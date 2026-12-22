@@ -72,13 +72,14 @@ impl PrefixWord {
     /// A counter of the same shape as the hardware's, for `elapsed` since the
     /// server started.
     ///
-    /// Monotonic and non-zero for any elapsed time, including zero.
+    /// Non-zero and non-decreasing. After about 29 hours the simulated
+    /// counter reaches its maximum and stays there until the server restarts.
     pub fn from_elapsed(elapsed: std::time::Duration) -> Self {
         let ticks = elapsed
             .as_millis()
             .saturating_mul(u128::from(Self::OBSERVED_RATE))
             / 1000;
-        let advanced = Self::OBSERVED_BASE.wrapping_add(u32::try_from(ticks).unwrap_or(u32::MAX));
+        let advanced = Self::OBSERVED_BASE.saturating_add(u32::try_from(ticks).unwrap_or(u32::MAX));
         Self::new(advanced).unwrap_or(Self(NonZeroU32::MIN))
     }
 
@@ -313,6 +314,33 @@ mod tests {
         let early = PrefixWord::from_elapsed(std::time::Duration::ZERO);
         let late = PrefixWord::from_elapsed(std::time::Duration::from_millis(2580));
         assert_eq!(late.get() - early.get(), 103_200, "≈40,000 per second");
+    }
+
+    #[test]
+    fn long_uptimes_saturate_only_the_fifth_word_of_both_replies() {
+        use std::time::Duration;
+
+        let replies = |word| {
+            [
+                beat_grid(&[0, 1, 0x31, 0xc4, 0, 0, 0, 100], word),
+                waveform_detail(&[3, 1, 4, 1, 5], 1, word),
+            ]
+        };
+        let baseline = replies(PrefixWord::from_elapsed(Duration::ZERO));
+        // At 40 ticks per millisecond, base + ticks reaches 2^32 at 104_857_600 ms.
+        for (uptime, expected) in [
+            (Duration::from_millis(104_857_599), u32::MAX - 39),
+            (Duration::from_millis(104_857_600), u32::MAX),
+            (Duration::from_millis(104_857_601), u32::MAX),
+            (Duration::MAX, u32::MAX),
+        ] {
+            let word = PrefixWord::from_elapsed(uptime);
+            for (before, after) in baseline.iter().zip(replies(word)) {
+                assert_eq!(&after[16..20], &expected.to_le_bytes(), "{uptime:?}");
+                assert_eq!(&after[..16], &before[..16]);
+                assert_eq!(&after[20..], &before[20..]);
+            }
+        }
     }
 
     #[test]

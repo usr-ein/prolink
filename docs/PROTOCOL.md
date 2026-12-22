@@ -777,6 +777,11 @@ the same load, so it is per-reply, monotonic, ~40,000/second — a counter or
 allocator address. **It must be non-zero**: with zero the main waveform does not
 draw (F33). We emit a counter of the same shape.
 
+Our server starts at `0x06000000` and adds 40 per millisecond. At
+104,857,600 ms the sum reaches 2³². We hold the word at `0xffffffff`
+from then until restart so it stays non-zero and never goes backwards.
+The captures do not show what a real player does at that boundary.
+
 ### 5.12 A plain medium: FOLDER, and three requests nobody answers *(emulated)*
 
 A stick with no rekordbox library is served by its folders, and everything a
