@@ -1669,6 +1669,8 @@ fn track_info_is_six_items_with_the_container_first_and_the_file_size_on_the_pat
 
 // -- binary replies -------------------------------------------------------
 
+mod beat_grid;
+
 #[test]
 fn a_track_with_no_analysis_answers_with_an_empty_blob_and_not_an_error() {
     // A synthetic medium has no files behind it, which is the same shape as a
