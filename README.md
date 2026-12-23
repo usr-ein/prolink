@@ -43,8 +43,31 @@ Or as a library, `cargo add prolink` — see [docs.rs/prolink](https://docs.rs/p
 From a clone, `cargo build --release` puts the same binary in
 `target/release/prolink`.
 
-Everything except `announce`, `serve` and `status --announce` transmits nothing
-on any Pro DJ Link port, so it is safe beside a live rig.
+### Try a deck without hardware
+
+```sh
+prolink test-deck --demo                      # browse three synthetic tracks
+prolink test-deck --demo --playlist 1         # see the running order
+prolink test-deck --demo --track 2            # read the start, middle and end
+```
+
+Test Deck runs the database and file protocols on loopback. It needs neither
+rekordbox nor a music collection. To test a local copy of rekordbox in EXPORT
+mode, [Virtual CDJ](docs/TESTING.md#same-computer-checks) can announce an
+idle player. Enabling LINK in rekordbox may share your collection over the
+network even though the simulated player stays on this computer.
+
+### Share a test export with an XDJ-RX3
+
+The experimental [USB Link Export source](docs/RX3-USB-LINK-EXPORT.md)
+serves a classic export on a dedicated wired adapter. It requires separate
+USB MIDI activation. The [Recordbox companion](https://github.com/fantuz/recordbox)
+can prepare a snapshot, supervise the helper and handle activation. Physical
+RX3 testing is still pending.
+
+For a passive view of a live network, start with `devices` or `status`
+without `--announce`. Commands that claim a number or share media can
+interfere with a live setup.
 
 ### Seeing what is on the network
 

@@ -2,6 +2,57 @@
 
 # Testing against real hardware
 
+## Same-computer checks
+
+From a checkout, build the CLI with `cargo build --locked -p prolink-cli`.
+These local commands refuse `--interface` in either position.
+
+### Test Deck
+
+Run the two ends of a session on temporary IPv4 loopback ports. The demo
+keeps its three tracks in memory. No player announcement goes out.
+
+```sh
+target/debug/prolink test-deck --demo --search night
+target/debug/prolink test-deck --demo --folder 0
+target/debug/prolink test-deck --demo --playlist 1
+target/debug/prolink test-deck --demo --track 2
+```
+
+Expect *Night Bus* in the search results and tracks 2, 1, 3 in the playlist.
+The test load reads three ranges of a generated WAV. To check a trusted
+classic export, replace `--demo` with the directory containing
+`PIONEER/rekordbox/export.pdb` and use IDs from its listing. OneLibrary
+alone is unsupported. Only the selected file enters the loopback file
+server. Other local processes could access it during the check. Keep the
+export unchanged. The byte counts describe the cue and beat grid replies,
+not whether the cues or grid are musically correct.
+
+### Virtual CDJ
+
+With rekordbox closed, run
+`python3 tools/virtual_cdj_check.py target/debug/prolink` on a machine with
+loopback UDP 50000 and 50002 and TCP 12523 free. The script pretends to be
+the desktop peer and tests idle announcements, compact and padded menu
+replies, disconnection and the absence of menu labels in verbose output.
+
+To try a real local peer, use an isolated network and a disposable library.
+Start rekordbox in EXPORT mode. Run `prolink virtual-cdj` to send idle
+player 2 announcements and status to `127.0.0.1` for 45 seconds. This
+default sends no database request. Use `--seconds 5` for a shorter test or
+press Ctrl+C to end it. The allowed range is 5 to 120 seconds.
+
+Only if you intend to share the test library, run
+`prolink virtual-cdj --root-count` and select LINK in rekordbox. The CLI
+asks once for the root menu, reports the server number and category count,
+and disconnects its database session. It opens no playlist or track.
+**Disconnect LINK in rekordbox separately.** Its own listeners can be
+reachable over other network interfaces even after the command exits.
+
+For physical tests of the separate computer role, see
+[RX3 USB Link Export](RX3-USB-LINK-EXPORT.md). The port 111 requirement
+below applies to the player role.
+
 ## Serving needs a privileged port
 
 A CDJ finds a peer's file server by asking its portmapper on **UDP/111**, and

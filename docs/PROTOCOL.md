@@ -807,6 +807,25 @@ loaded one (E10-E17: 28 tagged rows, none marked loaded).
 
 ---
 
+### 5.13 Desktop database sessions *(software observations)*
+
+In a local EXPORT session, rekordbox 7.3.0 on Windows returned two argument
+tags on the introduction, root acknowledgement and menu header, and zero
+on the footer. The client accepts those lengths in their matching request
+contexts. It still checks transaction IDs and the compact field values.
+Ordinary player messages retain the twelve-byte tag area. A count above
+one million rows is refused before paging, apart from the existing
+no-results sentinel.
+
+The [experimental RX3 source](RX3-USB-LINK-EXPORT.md) has a separate
+computer listener. It accepts the extended setup there and emits computer
+menu rows without changing how the ordinary player server encodes them.
+The edited-grid tests exercise the existing player reply against synthetic
+DAT and EXT pairs. They establish the bytes this server returns, leaving a
+comparison with a physical deck open.
+
+---
+
 ## 6. What a device must do to be browsable
 
 The complete list, learned by getting each one wrong in turn:
