@@ -1299,21 +1299,81 @@ impl Message {
     /// decode-then-encode reproduces a captured message byte for byte and
     /// encode-then-decode reproduces the message.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + 8 * self.args.len());
+        Self::encode_fields(
+            self.transaction_id,
+            self.kind,
+            self.args.as_slice(),
+            ARG_TAG_BLOB_LEN,
+        )
+    }
+
+    /// Decode a request addressed to a computer. In addition to the original
+    /// padded header, Link Export uses exactly one tag per argument. Keep the
+    /// twelve-argument request bound. Only outgoing extended rows need more.
+    /// Wire reference: chrisle/rbxport, `rbl-dbserver`, cbca3116.
+    pub fn decode_link_request(data: &[u8]) -> Result<(Self, usize)> {
+        let mut reader = Reader::new(data);
+        reader.magic()?;
+        let transaction = reader.tagged_u32("transaction id")?;
+        let kind = MessageKind(reader.tagged_u16("message type")?);
+        let count = usize::from(reader.tagged_u8("argument count")?);
+        reader.expect_tag(FieldTag::BLOB, "argument tags")?;
+        let width = usize::try_from(reader.u32()?).unwrap_or(usize::MAX);
+        if width == ARG_TAG_BLOB_LEN {
+            return Self::decode(data);
+        }
+        if width != count || count > Arguments::MAX {
+            return Err(Error::malformed(14, "invalid Link Export argument count"));
+        }
+        let tags = reader.take(width)?;
+        let mut fields = Vec::with_capacity(count);
+        let mut previous = 1;
+        for (index, &tag) in tags.iter().enumerate() {
+            let field = if ArgTag(tag) == ArgTag::BLOB && previous == 0 {
+                Field::Blob(Vec::new())
+            } else {
+                reader.field(ArgTag(tag), index)?
+            };
+            previous = field.presence_value();
+            fields.push(field);
+        }
+        Ok((
+            Self::new(transaction, kind, Arguments(fields)),
+            reader.position(),
+        ))
+    }
+
+    /// Encode a Link Export reply with an unpadded tag list.
+    pub fn encode_link_reply(&self) -> Vec<u8> {
+        Self::encode_fields(
+            self.transaction_id,
+            self.kind,
+            self.args.as_slice(),
+            self.args.len(),
+        )
+    }
+
+    fn encode_fields(
+        transaction: u32,
+        kind: MessageKind,
+        fields: &[Field],
+        width: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN + 8 * fields.len());
         Field::U32(MAGIC).write(&mut out);
-        Field::U32(self.transaction_id).write(&mut out);
-        Field::U16(self.kind.0).write(&mut out);
-        let count = u8::try_from(self.args.len()).unwrap_or(0);
+        Field::U32(transaction).write(&mut out);
+        Field::U16(kind.0).write(&mut out);
+        let count = u8::try_from(fields.len()).unwrap_or(0);
         Field::U8(count).write(&mut out);
 
-        let mut tags = [0u8; ARG_TAG_BLOB_LEN];
-        for (slot, field) in tags.iter_mut().zip(self.args.as_slice()) {
+        let mut tags = vec![0u8; width];
+        for (slot, field) in tags.iter_mut().zip(fields) {
             *slot = field.arg_tag().0;
         }
-        Field::Blob(tags.to_vec()).write(&mut out);
+        Field::Blob(tags).write(&mut out);
 
         let mut previous = 1u32;
-        for field in self.args.as_slice() {
+        for field in fields {
             let omitted = previous == 0 && matches!(field, Field::Blob(blob) if blob.is_empty());
             if !omitted {
                 field.write(&mut out);
@@ -2202,6 +2262,20 @@ impl MenuItem {
             key_index: message.number(11).unwrap_or(0),
         })
     }
+
+    /// Encode the sixteen-field menu row negotiated by the two-argument
+    /// Link Export setup. The additional key and BPM fields are absent on
+    /// player-to-player connections. See chrisle/rbxport, `rbl-dbserver/src/item.rs`.
+    pub fn encode_link_row(&self, transaction: u32, key_id: u32, key: &str, tempo: u32) -> Vec<u8> {
+        let mut fields = self.to_message(transaction).args.0;
+        fields.extend([
+            Field::U32(key_id),
+            Field::U32(label_bytes(key)),
+            Field::from(key),
+            Field::U32(tempo),
+        ]);
+        Message::encode_fields(transaction, MessageKind::MENU_ITEM, &fields, fields.len())
+    }
 }
 
 // -- the root menu --------------------------------------------------------
@@ -2627,6 +2701,38 @@ mod tests {
 
     fn browsable(number: u8) -> BrowsableDeviceNumber {
         BrowsableDeviceNumber::new(number).expect("a browsable device number")
+    }
+
+    #[test]
+    fn compact_setup_is_opt_in_and_does_not_consume_the_next_frame() {
+        // Synthetic two-argument computer setup, using the measured tag widths.
+        let setup = hex("11872349ae11fffffffe1000000f021400000002060611000000011100000014");
+        let (message, used) = Message::decode_link_request(&setup.repeat(2)).unwrap();
+        assert_eq!(used, setup.len());
+        assert_eq!(message.number(1), Some(20));
+        assert_eq!(message.encode_link_reply(), setup);
+        assert!(Message::decode(&setup).is_err());
+        assert_eq!(
+            Message::decode_link_request(&message.encode()).unwrap().0,
+            message
+        );
+        for n in 0..used {
+            assert!(
+                Message::decode_link_request(&setup[..n])
+                    .unwrap_err()
+                    .is_truncated()
+            );
+        }
+    }
+
+    #[test]
+    fn computer_render_extends_only_the_outgoing_row() {
+        let row = MenuItem::named(1, ItemType::TRACK_TITLE, "Title");
+        let bytes = row.encode_link_row(7, 3, "Am", 12_000);
+        assert_eq!(&bytes[14..20], &[16, 0x14, 0, 0, 0, 16]);
+        assert_eq!(&bytes[32..36], &[6, 6, 2, 6]);
+        assert!(bytes.ends_with(&[0x11, 0, 0, 0x2e, 0xe0]));
+        assert_eq!(row.to_message(7).args.len(), 12);
     }
 
     // -- captured messages ------------------------------------------------

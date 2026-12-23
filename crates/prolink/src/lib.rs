@@ -69,6 +69,7 @@ pub mod consume;
 pub mod device;
 pub mod discovery;
 pub mod interface;
+pub mod local_cdj;
 pub mod media;
 pub mod monitor;
 pub mod playback;
@@ -76,6 +77,7 @@ pub mod serve;
 pub mod virtual_cdj;
 pub mod volumes;
 
+mod adapters;
 mod error;
 mod socket;
 

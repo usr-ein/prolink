@@ -435,7 +435,7 @@ fn shared(media: impl IntoIterator<Item = Arc<Medium>>) -> Shared {
     Shared {
         tags: TagLists::default(),
         loaded: Arc::new(LoadedTracks::default()),
-        device: BrowsableDeviceNumber::new(2).expect("device 2 is browsable"),
+        device: Identity::Player(BrowsableDeviceNumber::new(2).expect("device 2 is browsable")),
         media: Arc::new(MediaSet::new(media)),
         started: Instant::now(),
     }
@@ -457,7 +457,12 @@ fn ask(session: &mut Session, shared: &Shared, request: &Message) -> Vec<Message
     let mut replies = Vec::new();
     let mut consumed = 0;
     while let Some(rest) = out.get(consumed..).filter(|rest| !rest.is_empty()) {
-        let (message, used) = Message::decode(rest).expect("our own replies decode");
+        let decode = if shared.computer() {
+            Message::decode_link_request
+        } else {
+            Message::decode
+        };
+        let (message, used) = decode(rest).expect("our own replies decode");
         consumed += used;
         replies.push(message);
     }
@@ -503,6 +508,188 @@ fn menu(kind: MessageKind, extra: &[u32]) -> Message {
         extra,
     )
     .expect("at most twelve arguments")
+}
+
+fn computer(medium: Arc<Medium>, peer: Arc<AtomicU32>) -> Shared {
+    let mut shared = shared([medium]);
+    shared.device = Identity::Computer {
+        device: Arc::new(AtomicU8::new(17)),
+        peer,
+    };
+    shared
+}
+
+fn computer_menu(kind: u16, args: &[u32]) -> Message {
+    Message::menu_request(
+        31,
+        MessageKind(kind),
+        descriptor(Slot::REKORDBOX, MenuTarget::MAIN),
+        args,
+    )
+    .expect("bounded RX3 request")
+}
+
+#[test]
+fn rx3_search_selection_loads_only_that_track_with_the_same_absolute_path() {
+    let medium = usb();
+    let selected = medium.library().tracks.values().nth(3).unwrap();
+    let shared = computer(Arc::clone(&medium), Arc::new(AtomicU32::new(0)));
+    let mut session = Session::default();
+    let mut rows = |kind, args: &[u32]| browse(&mut session, &shared, &computer_menu(kind, args));
+    let tracks = rows(0x1200, &[0, 0]);
+    assert_eq!(tracks, rows(0x1004, &[0]));
+    assert_eq!(tracks.len(), medium.track_count());
+    let result = rows(0x1200, &[0, selected.id]);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, selected.id);
+    assert_eq!(result[0].label1, selected.title);
+    assert!(
+        rows(0x1200, &[0, u32::MAX]).is_empty(),
+        "absent ID must not fall back to a different song"
+    );
+    let info = rows(0x2102, &[selected.id]);
+    assert_eq!(info.len(), 7);
+    assert_eq!(info[4].argument0, selected.file_size);
+    assert_eq!(info[4].label1, selected.file_path);
+    assert_eq!(info[6].label1, selected.key);
+    assert_eq!(rows(0x2002, &[selected.id]).len(), 16);
+    assert_eq!(rows(0x2602, &[selected.id]).len(), 13);
+    assert_eq!(rows(0x100b, &[0]), rows(0x1014, &[0]));
+    let keys = rows(0x110b, &[0, selected.key_id]);
+    assert!(
+        keys.iter().any(|row| row.id == selected.id),
+        "the selected track belongs to its key"
+    );
+    assert!(
+        keys.iter()
+            .all(|row| medium.library().tracks[&row.id].key_id == selected.key_id),
+        "legacy keys are exact"
+    );
+}
+
+#[test]
+fn rx3_blob_envelopes_and_silent_notifications_keep_the_stream_aligned() {
+    let shared = computer(usb(), Arc::new(AtomicU32::new(0)));
+    let mut session = Session::default();
+    for (request, response, size) in [
+        (0x2103, 0x4002, 0),
+        (0x3006, 0x4d02, 160),
+        (0x2b04, 0x4e02, 0),
+        (0x2c04, 0x4f02, 0),
+    ] {
+        let replies = ask(&mut session, &shared, &computer_menu(request, &[u32::MAX]));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].kind, MessageKind(response));
+        assert_eq!(replies[0].number(0), Some(u32::from(request)));
+        assert_eq!(replies[0].number(2), Some(size));
+    }
+    for kind in [0x3201, 0x3203, 0x2005, 0x2205] {
+        assert!(
+            ask(&mut session, &shared, &computer_menu(kind, &[1])).is_empty(),
+            "unexpected reply to {kind:04x}"
+        );
+    }
+    let kind = ask(&mut session, &shared, &computer_menu(0x3303, &[0]));
+    assert_eq!(kind[0].number(1), Some(1));
+}
+
+#[tokio::test]
+async fn computer_listener_negotiates_extended_setup_and_revokes_a_live_connection() {
+    let peer = Arc::new(AtomicU32::new(0));
+    let server = Arc::new(computer(usb(), Arc::clone(&peer)));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = spawn_link_listener(listener, server, None);
+    let mut denied = TcpStream::connect(address).await.unwrap();
+    assert!(
+        is_closed(&mut denied, Duration::from_secs(2)).await,
+        "no admission while waiting to join"
+    );
+    peer.store(u32::from(Ipv4Addr::LOCALHOST), Ordering::Release);
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&PREAMBLE).await.unwrap();
+    let mut received = Vec::new();
+    read_exactly(&mut client, &mut received, PREAMBLE.len()).await;
+    assert_eq!(received, PREAMBLE);
+    let setup = hex("11872349ae11fffffffe1000000f021400000002060611000000011100000014");
+    client.write_all(&setup).await.unwrap();
+    let response = hex("11872349ae11fffffffe1000000f021400000002060611000000111100000014");
+    received.clear();
+    read_exactly(&mut client, &mut received, response.len()).await;
+    assert_eq!(received, response);
+    let list = computer_menu(0x1200, &[0, 0]);
+    client.write_all(&list.encode_link_reply()).await.unwrap();
+    let success = Message::success(31, list.kind, 651).encode_link_reply();
+    received.clear();
+    read_exactly(&mut client, &mut received, success.len()).await;
+    assert_eq!(received, success);
+    let render = Message::render_of(32, list.descriptor().unwrap(), 1, 1, 651);
+    client.write_all(&render.encode_link_reply()).await.unwrap();
+    let header = Message::new(32, MessageKind::MENU_HEADER, [Field::U32(1), Field::U32(1)])
+        .encode_link_reply();
+    received.clear();
+    read_exactly(&mut client, &mut received, header.len() + 20).await;
+    assert_eq!(&received[..header.len()], header);
+    assert_eq!(&received[header.len() + 14..], &[16, 0x14, 0, 0, 0, 16]);
+    let footer = Message::menu_footer(32).encode_link_reply();
+    while !received.ends_with(&footer) && received.len() < 4_096 {
+        let want = received.len() + 1;
+        read_exactly(&mut client, &mut received, want).await;
+    }
+    assert!(
+        received.ends_with(&footer),
+        "the extended row is followed by its footer"
+    );
+    peer.store(0, Ordering::Release);
+    assert!(
+        is_closed(&mut client, Duration::from_secs(2)).await,
+        "loss of the link revokes even idle sessions"
+    );
+    task.abort();
+}
+
+async fn is_closed(stream: &mut TcpStream, wait: Duration) -> bool {
+    let mut byte = [0];
+    match tokio::time::timeout(wait, stream.read(&mut byte)).await {
+        Ok(Ok(0) | Err(_)) => true,
+        Ok(Ok(_)) | Err(_) => false,
+    }
+}
+
+#[tokio::test]
+async fn computer_port_query_requires_the_joined_peer_and_the_complete_query() {
+    let peer = Arc::new(AtomicU32::new(u32::from(Ipv4Addr::new(127, 0, 0, 2))));
+    let shared = Arc::new(computer(usb(), Arc::clone(&peer)));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = spawn_link_listener(listener, shared, Some(PORT));
+    let mut other = TcpStream::connect(address).await.unwrap();
+    let wait = Duration::from_secs(2);
+    assert!(is_closed(&mut other, wait).await, "wrong peer");
+
+    peer.store(u32::from(Ipv4Addr::LOCALHOST), Ordering::Release);
+    let mut invalid = TcpStream::connect(address).await.unwrap();
+    invalid
+        .write_all(&[0; dbserver::PORT_QUERY.len()])
+        .await
+        .unwrap();
+    assert!(is_closed(&mut invalid, wait).await, "wrong query");
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&dbserver::PORT_QUERY[..8]).await.unwrap();
+    client.write_all(&dbserver::PORT_QUERY[8..]).await.unwrap();
+    let mut answer = Vec::new();
+    read_exactly(&mut client, &mut answer, 2).await;
+    assert_eq!(answer, dbserver::encode_port_reply(PORT));
+
+    let mut pending = TcpStream::connect(address).await.unwrap();
+    pending.write_all(&dbserver::PORT_QUERY[..8]).await.unwrap();
+    peer.store(0, Ordering::Release);
+    assert!(
+        is_closed(&mut pending, wait).await,
+        "revoked during a query"
+    );
+    task.abort();
 }
 
 // -- the captured request surface -----------------------------------------

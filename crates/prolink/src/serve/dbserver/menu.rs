@@ -54,8 +54,8 @@
 use std::collections::BTreeMap;
 
 use prolink_proto::dbserver::{
-    Arguments, CamelotKey, Drill, FILTER_ALL, ItemType, METADATA_ITEMS, MenuItem, MessageKind,
-    ROOT_CATEGORIES, SORT_MENU, SortOrder, TRACK_INFO_ITEMS,
+    Arguments, CamelotKey, Drill, FILTER_ALL, ItemType, METADATA_ITEMS, MenuItem, Message,
+    MessageKind, ROOT_CATEGORIES, SORT_MENU, SortOrder, TRACK_INFO_ITEMS,
 };
 use prolink_rekordbox::{Library, Track};
 
@@ -105,6 +105,108 @@ enum Position {
     /// The 1-based position in the list being served, which is what a playlist
     /// and a history list carry.
     InList,
+}
+
+/// Computer-source differences, including the RX3's older search-load and
+/// exact-key routes. Reference: chrisle/rbxport cbca3116, link-testing.md
+/// HW-RX3-01 and HW-BRW-06. Other requests reuse the player menus.
+pub(super) fn link_items(
+    message: &Message,
+    library: &Library,
+    extended: bool,
+) -> Option<Vec<MenuItem>> {
+    let id = message.number(1).unwrap_or_default();
+    let filter = message.number(2).unwrap_or_default();
+    let sort = SortOrder(id);
+    Some(match message.kind {
+        MessageKind(0x1200) => {
+            // A search selection is rendered from row zero. Serving all
+            // tracks here loads the first alphabetical track instead.
+            let tracks = if filter == 0 {
+                sorted(all_tracks(library), sort)
+            } else {
+                library.tracks.get(&filter).into_iter().collect()
+            };
+            track_items(tracks, sort, Position::TrackNumber)
+        }
+        MessageKind(0x100b) => named(library, Filter::Key),
+        MessageKind(0x110b) => key_drill(library, 2, &[filter, 0], sort),
+        MessageKind::GET_TRACK_INFO => {
+            let mut rows = track_info(library, id);
+            if let Some(track) = library.tracks.get(&id) {
+                if let Some(container) = rows.first_mut() {
+                    container.argument0 = 1;
+                    container.id = container.id.max(1);
+                    if extended {
+                        container.item_type = ItemType(0x2304);
+                    }
+                }
+                rows.push(MenuItem::named(track.key_id, ItemType::KEY, &track.key));
+            }
+            rows
+        }
+        MessageKind::GET_METADATA => {
+            let mut rows = metadata(library, id);
+            if let Some(track) = library.tracks.get(&id) {
+                let year = MenuItem::named(u32::from(track.year), ItemType::YEAR, "");
+                if extended {
+                    if let Some(title) = rows.first_mut() {
+                        title.item_type = ItemType(0x2304);
+                    }
+                    // Desktop order puts the comment between date and year.
+                    if let Some(at) = rows
+                        .iter()
+                        .position(|row| row.item_type == ItemType::COMMENT)
+                    {
+                        let comment = rows.remove(at);
+                        rows.insert(10, comment);
+                    }
+                    rows.insert(11, year);
+                } else {
+                    rows.insert(12, year);
+                }
+                rows.push(MenuItem::named(
+                    track.original_artist_id,
+                    ItemType::ORIGINAL_ARTIST,
+                    &track.original_artist,
+                ));
+                rows.push(MenuItem::named(
+                    track.remixer_id,
+                    ItemType::REMIXER,
+                    &track.remixer,
+                ));
+            }
+            rows
+        }
+        MessageKind(0x2602) => library.tracks.get(&id).map(delivery).unwrap_or_default(),
+        _ => return None,
+    })
+}
+
+/// The post-load delivery menu uses a different order from track metadata.
+/// Its account fields remain blank. See link-testing.md HW-POST-01.
+fn delivery(track: &Track) -> Vec<MenuItem> {
+    let named = MenuItem::named;
+    let mut title = MenuItem::track(track.id, &track.title, "", ItemType::TRACK_TITLE, track.id);
+    title.argument0 = track.id;
+    let mut end = named(0, ItemType(0x4f), "");
+    end.argument0 = track.id;
+    end.artwork_id = 1;
+    vec![
+        named(0, ItemType(0x36), ""),
+        named(track.artist_id, ItemType::ARTIST, &track.artist),
+        named(track.key_id, ItemType::KEY, ""),
+        named(u32::from(track.duration), ItemType::DURATION, ""),
+        title,
+        named(track.id, ItemType::COMMENT, &track.comment),
+        named(track.album_id, ItemType::ALBUM, &track.album),
+        named(track.tempo, ItemType::TEMPO, ""),
+        named(track.id, ItemType(0x37), ""),
+        named(track.label_id, ItemType::LABEL, &track.label),
+        named(u32::from(track.container.0), ItemType(0x12), ""),
+        named(track.genre_id, ItemType::GENRE, &track.genre),
+        end,
+    ]
 }
 
 /// Turn a menu request into the rows it should produce.
