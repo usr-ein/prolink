@@ -416,6 +416,11 @@ impl TrackInfo {
 /// that never completes a message, not a working size.
 const MAX_BUFFER: usize = 8 * 1024 * 1024;
 
+// Limit the initial reservation even when the advertised count fits.
+// Refuse implausible totals before asking the peer for the first page.
+const RESERVE_ROWS: u32 = 4096;
+const MAX_MENU_ROWS: u32 = 1_000_000;
+
 /// Bytes to ask the socket for at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -916,11 +921,17 @@ impl DbClient {
             debug!(?kind, "the player has nothing under that");
             return Ok(Vec::new());
         }
+        if count > MAX_MENU_ROWS {
+            return Err(Error::Refused {
+                what: "a dbserver menu request",
+                detail: format!("{kind:?} claims {count} rows, more than {MAX_MENU_ROWS}"),
+            });
+        }
         self.render(descriptor, count).await
     }
 
     async fn render(&mut self, descriptor: Descriptor, count: u32) -> Result<Vec<MenuItem>> {
-        let mut items = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut items = Vec::with_capacity(usize::try_from(count.min(RESERVE_ROWS)).unwrap_or(0));
         let mut offset = 0;
         let mut last = None;
         while offset < count {
@@ -944,7 +955,7 @@ impl DbClient {
     async fn read_page(&mut self, transaction: u32) -> Result<Vec<MenuItem>> {
         let mut items = Vec::new();
         loop {
-            let message = self.recv().await?;
+            let message = self.recv(MessageKind::RENDER_MENU).await?;
             if message.transaction_id != transaction {
                 return Err(self.desynchronise(transaction, &message));
             }
@@ -995,7 +1006,7 @@ impl DbClient {
         let transaction = message.transaction_id;
         let kind = message.kind;
         self.send(&message).await?;
-        let reply = self.recv().await?;
+        let reply = self.recv(kind).await?;
         if reply.transaction_id != transaction {
             return Err(self.desynchronise(transaction, &reply));
         }
@@ -1022,9 +1033,9 @@ impl DbClient {
             .map_err(Error::io("sending a dbserver message"))
     }
 
-    async fn recv(&mut self) -> Result<Message> {
+    async fn recv(&mut self, request: MessageKind) -> Result<Message> {
         loop {
-            if let Some(message) = self.take_message()? {
+            if let Some(message) = self.take_message(request)? {
                 trace!(?message, "<-");
                 return Ok(message);
             }
@@ -1038,12 +1049,12 @@ impl DbClient {
     /// stream with no length framing, and the only decode failure that is not
     /// fatal. Parsing resumes from a cursor rather than re-reading the whole
     /// buffer, so a multi-kilobyte cover does not cost a re-parse per segment.
-    fn take_message(&mut self) -> Result<Option<Message>> {
+    fn take_message(&mut self, request: MessageKind) -> Result<Option<Message>> {
         let pending = self.buffer.get(self.consumed..).unwrap_or_default();
         if pending.is_empty() {
             return Ok(None);
         }
-        match Message::decode(pending) {
+        match Message::decode_reply(pending, request) {
             Ok((message, used)) => {
                 self.consumed = self.consumed.saturating_add(used);
                 self.compact();
@@ -1134,7 +1145,7 @@ impl DbClient {
     }
 
     async fn expect_introduce_reply(&mut self) -> Result<DeviceNumber> {
-        let reply = self.recv().await?;
+        let reply = self.recv(MessageKind::INTRODUCE).await?;
         if reply.transaction_id != dbserver::SETUP_TRANSACTION_ID {
             return Err(self.desynchronise(dbserver::SETUP_TRANSACTION_ID, &reply));
         }
@@ -1274,6 +1285,8 @@ mod tests {
         wrong_transaction: bool,
         /// Accept the connection and then say nothing at all.
         deaf: bool,
+        /// Use the unpadded tag lists seen during desktop root browsing.
+        compact: bool,
     }
 
     impl Default for Library {
@@ -1286,6 +1299,7 @@ mod tests {
                 force_count: None,
                 wrong_transaction: false,
                 deaf: false,
+                compact: false,
             }
         }
     }
@@ -1458,7 +1472,12 @@ mod tests {
                     Err(poisoned) => poisoned.into_inner().push(message.clone()),
                 }
                 for reply in answer(&message, &library) {
-                    if socket.write_all(&reply.encode()).await.is_err() {
+                    let mut wire = reply.encode();
+                    if library.compact {
+                        wire[19] = wire[14];
+                        wire.drain(20 + reply.args.len()..32);
+                    }
+                    if socket.write_all(&wire).await.is_err() {
                         return;
                     }
                 }
@@ -1597,6 +1616,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_desktop_root_renders_eight_categories() {
+        let rows: Vec<_> = ROOT_CATEGORIES
+            .iter()
+            .take(8)
+            .map(|category| category.to_item())
+            .collect();
+        let player = player(Library {
+            rows: rows.clone(),
+            compact: true,
+            ..Library::default()
+        })
+        .await;
+        let mut client = connect(&player).await;
+        let root = client
+            .root_menu(Slot::REKORDBOX)
+            .await
+            .expect("desktop root");
+        assert_eq!(root.len(), 8, "desktop category count");
+        assert_eq!(root, rows, "mixed compact envelopes and regular menu rows");
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_introduction_is_accepted_only_during_setup() {
+        let (socket, port) = listener().await;
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut opening = dbserver::PREAMBLE.to_vec();
+            opening.extend(Message::introduce(us()).encode());
+            let mut received = vec![0; opening.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, opening, "keep the outgoing handshake unchanged");
+            let compact = hex("11872349ae11fffffffe1040000f021400000002060611000000001100000011");
+            let mut responses = dbserver::PREAMBLE.to_vec();
+            responses.extend_from_slice(&compact);
+            responses.extend_from_slice(&compact);
+            stream.write_all(&responses).await.unwrap();
+        });
+        let mut client = DbClient::connect_at(Ipv4Addr::LOCALHOST, port, us(), quick())
+            .await
+            .expect("compact setup reply");
+        assert_eq!(
+            client.server().get(),
+            17,
+            "peer reported its own device number"
+        );
+        assert!(
+            client.recv(MessageKind::MENU_ROOT).await.is_err(),
+            "a second introduction cannot answer a root menu request"
+        );
+        assert!(
+            client.is_desynchronised(),
+            "reject malformed subsequent frames"
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn introduce_reports_the_players_own_number_not_an_item_count() {
         // The one SUCCESS whose second argument is not a count (F7).
         let player = player(Library::default()).await;
@@ -1637,6 +1714,21 @@ mod tests {
     }
 
     // -- menus ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn an_excessive_menu_count_is_refused_before_rendering() {
+        let player = player(Library {
+            force_count: Some(MAX_MENU_ROWS + 1),
+            ..Library::default()
+        })
+        .await;
+        let mut client = connect(&player).await;
+        assert!(matches!(
+            client.tracks(Slot::USB, SortOrder::DEFAULT).await,
+            Err(Error::Refused { .. })
+        ));
+        assert!(player.of_kind(MessageKind::RENDER_MENU).is_empty());
+    }
 
     #[tokio::test]
     async fn a_menu_larger_than_one_render_is_paged() {

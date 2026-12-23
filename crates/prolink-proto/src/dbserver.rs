@@ -1206,12 +1206,44 @@ impl Message {
     /// is not speaking this protocol, and since there is no frame boundary to
     /// resynchronise on, the only remedy is to drop the connection.
     pub fn decode(data: &[u8]) -> Result<(Self, usize)> {
+        Self::decode_frame(data, None)
+    }
+
+    /// Decode a reply to the given request on a client connection.
+    ///
+    /// rekordbox 7.3.0 sends unpadded argument tags for the introduction,
+    /// root acknowledgement and menu boundaries. The returned length is the
+    /// number of bytes received. Re-encoding uses the standard padded form.
+    /// Callers still match the transaction ID. Servers use [`Self::decode`].
+    pub fn decode_reply(data: &[u8], request: MessageKind) -> Result<(Self, usize)> {
+        Self::decode_frame(data, Some(request))
+    }
+
+    fn decode_frame(data: &[u8], request: Option<MessageKind>) -> Result<(Self, usize)> {
         let mut reader = Reader::new(data);
         reader.magic()?;
         let transaction_id = reader.tagged_u32("transaction id")?;
         let kind = MessageKind(reader.tagged_u16("message type")?);
         let count = usize::from(reader.tagged_u8("argument count")?);
-        let tags = reader.arg_tag_blob()?;
+        let setup = transaction_id == SETUP_TRANSACTION_ID;
+        let compact = matches!(
+            (request, kind, count, setup),
+            (Some(MessageKind::INTRODUCE), MessageKind::SUCCESS, 2, true)
+                | (Some(MessageKind::MENU_ROOT), MessageKind::SUCCESS, 2, false)
+                | (
+                    Some(MessageKind::RENDER_MENU),
+                    MessageKind::MENU_HEADER,
+                    2,
+                    false
+                )
+                | (
+                    Some(MessageKind::RENDER_MENU),
+                    MessageKind::MENU_FOOTER,
+                    0,
+                    false
+                )
+        );
+        let tags = reader.arg_tag_blob(compact.then_some(count))?;
 
         if count > Arguments::MAX {
             return Err(Error::malformed(
@@ -1235,6 +1267,19 @@ impl Message {
             fields.push(field);
         }
 
+        if tags.len() == 2 {
+            let valid = match (request, fields.as_slice()) {
+                (Some(MessageKind::INTRODUCE), [Field::U32(0), Field::U32(1..=255)])
+                | (Some(MessageKind::RENDER_MENU), [Field::U32(1), Field::U32(0)]) => true,
+                (Some(MessageKind::MENU_ROOT), [Field::U32(echo), Field::U32(_)]) => {
+                    *echo == u32::from(MessageKind::MENU_ROOT.0)
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::malformed(22, "invalid compact reply fields"));
+            }
+        }
         let args = Arguments::new(fields).unwrap_or_default();
         let consumed = reader.position();
         Ok((
@@ -1606,11 +1651,20 @@ impl<'a> Reader<'a> {
         self.u32()
     }
 
-    /// The header's twelve-byte argument-tag blob.
-    fn arg_tag_blob(&mut self) -> Result<&'a [u8]> {
+    /// Desktop peers can omit padding on a limited set of replies.
+    fn arg_tag_blob(&mut self, compact_len: Option<usize>) -> Result<&'a [u8]> {
         let at = self.pos;
         self.expect_tag(FieldTag::BLOB, "argument tags")?;
         let length = self.u32()?;
+        if let Some(count) = compact_len
+            && usize::try_from(length) == Ok(count)
+        {
+            let tags = self.take(count)?;
+            if !tags.iter().all(|tag| *tag == ArgTag::U32.0) {
+                return Err(Error::malformed(at, "expected UInt32 reply tags"));
+            }
+            return Ok(tags);
+        }
         if length != u32::try_from(ARG_TAG_BLOB_LEN).unwrap_or(u32::MAX) {
             return Err(Error::malformed(
                 at,
@@ -3466,6 +3520,112 @@ mod tests {
     }
 
     // -- builders ---------------------------------------------------------
+
+    #[test]
+    fn compact_introduction_consumes_only_its_frame() {
+        // Synthetic setup success for player 2. Same fields as INTRODUCE_REPLY
+        // above, with two tag bytes instead of the hardware padding.
+        let mut wire = hex("11872349ae11fffffffe1040000f021400000002060611000000001100000002");
+        for end in 0..wire.len() {
+            let error = Message::decode_reply(&wire[..end], MessageKind::INTRODUCE).unwrap_err();
+            assert!(error.is_truncated(), "prefix of {end} bytes gave {error}");
+        }
+        assert!(
+            Message::decode(&wire).is_err(),
+            "the standard decoder must reject compact introductions"
+        );
+        let length = wire.len();
+        wire.extend(hex(MENU_CLOSE));
+        let (reply, used) = Message::decode_reply(&wire, MessageKind::INTRODUCE).unwrap();
+        assert_eq!(used, length, "leave the next frame in the buffer");
+        assert_eq!(reply, Message::introduce_reply(device(2)));
+        assert_eq!(reply.encode(), hex(INTRODUCE_REPLY), "keep padded output");
+        assert_eq!(
+            Message::decode(&wire[used..]).unwrap().0.kind,
+            MessageKind::MENU_CLOSE
+        );
+        let padded = hex(INTRODUCE_REPLY);
+        assert_eq!(
+            Message::decode_reply(&padded, MessageKind::INTRODUCE).unwrap(),
+            (reply, padded.len())
+        );
+    }
+
+    #[test]
+    fn compact_menu_frames_require_the_matching_request() {
+        let tx = FIRST_TRANSACTION_ID;
+        for (reply, request) in [
+            (
+                Message::success(tx, MessageKind::MENU_ROOT, 8),
+                MessageKind::MENU_ROOT,
+            ),
+            (Message::menu_header(tx), MessageKind::RENDER_MENU),
+            (Message::menu_footer(tx), MessageKind::RENDER_MENU),
+        ] {
+            let mut bytes = reply.encode();
+            bytes[19] = bytes[14];
+            bytes.drain(20 + reply.args.len()..32);
+            assert!(
+                Message::decode(&bytes).is_err(),
+                "inbound requests stay strict"
+            );
+            assert!(
+                Message::decode_reply(&bytes, MessageKind::GET_ARTWORK).is_err(),
+                "unrelated replies stay strict"
+            );
+            for end in 0..bytes.len() {
+                let error = Message::decode_reply(&bytes[..end], request).unwrap_err();
+                assert!(error.is_truncated(), "prefix of {end} bytes gave {error}");
+            }
+            let length = bytes.len();
+            bytes.extend(hex(MENU_CLOSE));
+            assert_eq!(
+                Message::decode_reply(&bytes, request).unwrap(),
+                (reply, length)
+            );
+        }
+        let mut wrong = hex("11872349ae11038000011040000f021400000002060611000010011100000008");
+        assert!(
+            Message::decode_reply(&wrong, MessageKind::MENU_ROOT).is_err(),
+            "wrong request echo"
+        );
+        wrong[26] = 0;
+        wrong[19] = 1;
+        assert!(
+            Message::decode_reply(&wrong, MessageKind::MENU_ROOT).is_err(),
+            "incomplete tag list"
+        );
+    }
+
+    #[test]
+    fn compact_introduction_checks_header_types_echo_and_device() {
+        let valid = hex("11872349ae11fffffffe1040000f021400000002060611000000001100000002");
+        for (at, value) in [
+            (9, 1),
+            (11, 0x41),
+            (14, 1),
+            (14, 3),
+            (19, 0),
+            (19, 1),
+            (19, 3),
+            (19, 13),
+            (20, 0xff),
+            (21, 0),
+            (22, 0x10),
+            (26, 1),
+            (27, 0x0f),
+            (30, 1),
+            (31, 0),
+        ] {
+            let mut changed = valid.clone();
+            changed[at] = value;
+            let error = Message::decode_reply(&changed, MessageKind::INTRODUCE).unwrap_err();
+            assert!(
+                matches!(error, Error::Malformed { .. }),
+                "offset {at} gave {error}"
+            );
+        }
+    }
 
     #[test]
     fn a_built_introduce_matches_a_real_one() {
