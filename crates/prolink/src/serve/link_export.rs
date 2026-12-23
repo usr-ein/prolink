@@ -207,6 +207,7 @@ impl Transport {
                 }
                 received = self.status.recv_from(&mut requests) => {
                     let (len, from) = received.map_err(Error::io("receiving USB status"))?;
+                    self.join.check_deadline(Instant::now())?;
                     if let Some((peer, number)) = self.join.joined()
                         && from.ip() == peer
                         && let Some(data) = requests.get(..len)

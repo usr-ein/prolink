@@ -418,15 +418,23 @@ fn listen(
                     handler.answer(service, &datagram, *from.ip())
                 })
                 .await;
-                if !dispatcher.allows(*from.ip()) {
-                    return;
-                }
                 let Some(socket) = socket.upgrade() else {
                     return;
                 };
                 match answered {
                     Ok(Some(reply)) => {
-                        if let Err(error) = socket.send_to(&reply, SocketAddr::V4(from)).await {
+                        let sent = if dispatcher.link_peer.is_some() {
+                            // Recheck after the disk read. Never keep the RX3
+                            // socket alive awaiting capacity after revocation.
+                            // UDP clients already retry dropped datagrams.
+                            if !dispatcher.allows(*from.ip()) {
+                                return;
+                            }
+                            socket.try_send_to(&reply, SocketAddr::V4(from))
+                        } else {
+                            socket.send_to(&reply, SocketAddr::V4(from)).await
+                        };
+                        if let Err(error) = sent {
                             warn!(%error, %from, "reply not sent");
                         }
                     }
@@ -603,15 +611,29 @@ mod tests {
             mount: port_of(&mount).unwrap(),
             nfs: port_of(&nfs).unwrap(),
         };
+        let peer = Arc::new(AtomicU32::new(u32::from(Ipv4Addr::LOCALHOST)));
         let server = NfsServer::start_sockets(
             Arc::new(RwLock::new(tree)),
             ports,
             portmap,
             mount,
             nfs,
-            Some(Arc::new(AtomicU32::new(u32::from(Ipv4Addr::LOCALHOST)))),
+            Some(Arc::clone(&peer)),
         );
         stream_from(&server, "/", &audio).await;
+        // Cancelling the owner's run revokes the grant even while the
+        // server is still bound. No new NFS call should receive a reply.
+        let client = bind();
+        let null = encode(Program::NFS, nfs2::VERSION, nfs2::Proc::NULL.0, &[], 9);
+        assert_eq!(round_trip(&client, ports.nfs, &null).await.len(), 24);
+        peer.store(0, std::sync::atomic::Ordering::Release);
+        client.send_to(&null, at(ports.nfs)).await.unwrap();
+        let mut reply = [0; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client.recv_from(&mut reply))
+                .await
+                .is_err()
+        );
         server.shutdown().await;
         for port in [ports.portmap, ports.mount, ports.nfs] {
             socket::bind_exclusive(Ipv4Addr::LOCALHOST, port, None).expect("listeners released");

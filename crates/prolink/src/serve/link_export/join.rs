@@ -56,7 +56,9 @@ impl Join {
         self.peer.zip(self.running)
     }
 
-    pub(super) fn tick(&mut self, now: Instant) -> Result<Action> {
+    // A packet may wake the task before the next timer tick. Check the
+    // old deadline before accepting anything that could extend the lease.
+    pub(super) fn check_deadline(&self, now: Instant) -> Result<()> {
         if now >= self.deadline {
             return Err(Error::LinkExport(if self.peer.is_none() {
                 "no XDJ-RX3 heard in 45 seconds. Check the USB adapter, driver and MIDI output"
@@ -64,6 +66,11 @@ impl Join {
                 "XDJ-RX3 stopped announcing. Check the USB connection and restart sharing"
             }));
         }
+        Ok(())
+    }
+
+    pub(super) fn tick(&mut self, now: Instant) -> Result<Action> {
+        self.check_deadline(now)?;
         let Some(peer) = self.peer else {
             return Ok(Action::Wait);
         };
@@ -101,6 +108,7 @@ impl Join {
         sender: Ipv4Addr,
         data: &[u8],
     ) -> Result<Option<Packet>> {
+        self.check_deadline(now)?;
         if sender == self.host.ip
             || !sender.is_link_local()
             || sender == Ipv4Addr::new(169, 254, 255, 255)
@@ -222,6 +230,30 @@ mod tests {
             join.tick(now + Duration::from_secs(45)).is_err(),
             "startup must expire"
         );
+    }
+
+    #[test]
+    fn a_late_announcement_cannot_revive_an_expired_source_between_ticks() {
+        let now = Instant::now();
+        let rx3 = announcement("XDJ-RX3");
+        let mut waiting = Join::new(HOST, now);
+        assert!(
+            waiting
+                .hear(now + Duration::from_secs(45), DECK.ip, &rx3)
+                .is_err()
+        );
+        assert!(waiting.joined().is_none());
+
+        let mut joined = Join::new(HOST, now);
+        joined.hear(now, DECK.ip, &rx3).unwrap();
+        while let Action::Broadcast(_) = joined.tick(now).unwrap() {}
+        assert_eq!(joined.joined(), Some((DECK.ip, 17)));
+        let on_time = now + Duration::from_millis(7999);
+        joined.hear(on_time, DECK.ip, &rx3).unwrap();
+        assert!(joined.tick(now + Duration::from_secs(8)).is_ok());
+        let late = on_time + Duration::from_millis(8001);
+        assert!(joined.hear(late, DECK.ip, &rx3).is_err());
+        assert!(joined.tick(late).is_err());
     }
 
     #[test]
