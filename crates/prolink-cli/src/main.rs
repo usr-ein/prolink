@@ -35,9 +35,8 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "prolink", version, about, long_about = None)]
 struct Cli {
-    /// The interface facing the CDJs. Guessed from the link-local address when
-    /// not given, which is right on a single-homed host and a coin toss on a
-    /// multi-homed one.
+    /// The interface facing the CDJs. Required for link-export, unavailable
+    /// for test-deck and virtual-cdj. Other commands can choose automatically.
     #[arg(long, short, global = true)]
     interface: Option<String>,
 
@@ -349,6 +348,19 @@ fn init_tracing(verbosity: u8) {
 
 type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
+async fn virtual_cdj(seconds: u16, root_count: bool) -> Result<(), BoxedError> {
+    eprintln!(
+        "If you enable LINK, disconnect it manually in rekordbox. LINK may share the collection on your network."
+    );
+    tokio::select! {
+        result = prolink::local_cdj::run(seconds, root_count, |event| println!("{event}")) => {
+            result?;
+        }
+        stop = tokio::signal::ctrl_c() => stop?,
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), BoxedError> {
     if cli.interface.is_some()
         && matches!(
@@ -358,72 +370,48 @@ async fn run(cli: Cli) -> Result<(), BoxedError> {
     {
         return Err("Omit --interface for a loopback session.".into());
     }
-    match cli.command {
+    dispatch(cli.command, cli.interface.as_deref()).await
+}
+
+async fn dispatch(command: Command, adapter: Option<&str>) -> Result<(), BoxedError> {
+    let interface = || choose_interface(adapter);
+    let duration = Duration::from_secs_f32;
+    match command {
         Command::TestDeck(args) => test_deck::run(args).await,
         Command::VirtualCdj {
             seconds,
             root_count,
-        } => {
-            eprintln!(
-                "If you enable LINK, disconnect it manually in rekordbox. LINK may share the collection on your network."
-            );
-            tokio::select! {
-                result = prolink::local_cdj::run(seconds, root_count, |event| println!("{event}")) => {
-                    result?;
-                }
-                stop = tokio::signal::ctrl_c() => stop?,
-            }
-            Ok(())
-        }
+        } => virtual_cdj(seconds, root_count).await,
         Command::LinkExport {
             usb,
             stop_on_stdin_eof,
-        } => link_export(cli.interface.as_deref(), &usb, stop_on_stdin_eof).await,
+        } => link_export(adapter, &usb, stop_on_stdin_eof).await,
         Command::Interfaces => list_interfaces(),
         Command::Devices { watch, seconds } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            watch_devices(interface, watch, Duration::from_secs_f32(seconds)).await
+            watch_devices(interface()?, watch, duration(seconds)).await
         }
         Command::Status {
             watch,
             seconds,
             announce,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            watch_status(interface, watch, Duration::from_secs_f32(seconds), announce).await
-        }
+        } => watch_status(interface()?, watch, duration(seconds), announce).await,
         Command::Announce {
             claim,
             number,
             name,
             generation,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            announce(interface, claim, number, &name, generation).await
-        }
+        } => announce(interface()?, claim, number, &name, generation).await,
         Command::Media {
             seconds,
             claim,
             number,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            list_media(interface, Duration::from_secs_f32(seconds), claim, number).await
-        }
-        Command::Rpcinfo { address } => {
-            rpcinfo(
-                address,
-                choose_interface(cli.interface.as_deref()).ok().as_ref(),
-            )
-            .await
-        }
+        } => list_media(interface()?, duration(seconds), claim, number).await,
+        Command::Rpcinfo { address } => rpcinfo(address, interface().ok().as_ref()).await,
         Command::PullDb {
             address,
             slot,
             output,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref()).ok();
-            pull_db(address, slot, output.as_deref(), interface.as_ref()).await
-        }
+        } => pull_db(address, slot, output.as_deref(), interface().ok().as_ref()).await,
         Command::Browse {
             address,
             slot,
@@ -432,9 +420,8 @@ async fn run(cli: Cli) -> Result<(), BoxedError> {
             track,
             number,
         } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
             browse(
-                interface,
+                interface()?,
                 address,
                 slot,
                 BrowseWhat {
@@ -454,9 +441,8 @@ async fn run(cli: Cli) -> Result<(), BoxedError> {
             generation,
             portmap_port,
         } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
             serve(
-                interface,
+                interface()?,
                 usb.as_deref(),
                 sd.as_deref(),
                 number,
