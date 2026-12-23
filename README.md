@@ -45,10 +45,13 @@ From a clone, `cargo build --release` puts the same binary in
 
 ### Try a deck without hardware
 
+Build the checkout to use the new commands before their first release.
+
 ```sh
-prolink test-deck --demo                      # browse three synthetic tracks
-prolink test-deck --demo --playlist 1         # see the running order
-prolink test-deck --demo --track 2            # read the start, middle and end
+cargo build --locked -p prolink-cli
+target/debug/prolink test-deck --demo               # three synthetic tracks
+target/debug/prolink test-deck --demo --playlist 1  # running order
+target/debug/prolink test-deck --demo --track 2     # start, middle and end
 ```
 
 Test Deck runs the database and file protocols on loopback. It needs neither
