@@ -207,6 +207,33 @@ impl Covers {
     }
 }
 
+// DeviceSQL supplies the artwork and analysis paths. Resolve them on the
+// selected volume and refuse links that lead outside it.
+fn read_local_asset(root: &Path, path: &str) -> Option<Vec<u8>> {
+    std::fs::read(local_asset(&root.canonicalize().ok()?, path)?).ok()
+}
+
+/// Resolve one DeviceSQL path under a previously canonicalised volume root.
+/// A Link Export file is subject to the same restrictions as artwork and ANLZ.
+pub(super) fn local_asset(root: &Path, path: &str) -> Option<PathBuf> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() || path.contains(['\\', ':']) {
+        return None;
+    }
+    let path = Path::new(path);
+    if path
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let candidate = root.join(path).canonicalize().ok()?;
+    if !candidate.starts_with(root) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
 impl Medium {
     /// Where the rekordbox database lives on every medium.
     pub const PDB_PATH: &'static str = "PIONEER/rekordbox/export.pdb";
@@ -336,8 +363,7 @@ impl Medium {
     fn read_settings(volume: &Path) -> Vec<u8> {
         // A medium with no saved settings is ordinary, so a missing file is not
         // an error.
-        std::fs::read(volume.join(Self::SETTINGS_PATH))
-            .ok()
+        read_local_asset(volume, Self::SETTINGS_PATH)
             .and_then(|raw| prolink_rekordbox::SettingsFile::parse(&raw).ok())
             .map(|file| file.wire_settings().to_vec())
             .unwrap_or_default()
@@ -525,7 +551,7 @@ impl Medium {
         else {
             return Vec::new();
         };
-        let bytes = std::fs::read(root.join(path.trim_start_matches('/'))).unwrap_or_default();
+        let bytes = read_local_asset(root, path).unwrap_or_default();
         // A read that failed is not remembered: the file may simply not have
         // been reachable this once, and caching the emptiness would make a
         // cover that is there stay missing for the life of the medium.
@@ -611,7 +637,7 @@ impl Medium {
             if relative.is_empty() {
                 return None;
             }
-            let bytes = std::fs::read(root.join(relative.trim_start_matches('/'))).ok()?;
+            let bytes = read_local_asset(root, relative)?;
             AnlzFile::parse(&bytes).ok()
         };
         Analysis {
@@ -683,6 +709,33 @@ mod tests {
         jpeg.resize(cover, 0x5a);
         std::fs::write(root.join("cover.jpg"), &jpeg).expect("a cover");
         root
+    }
+
+    #[test]
+    fn a_database_path_stays_inside_the_export() {
+        let parent = plain_stick("local-assets", 0, 8);
+        let root = parent.join("export");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("grid.DAT"), b"grid").unwrap();
+        assert_eq!(
+            read_local_asset(&root, "/grid.DAT").as_deref(),
+            Some(b"grid".as_slice())
+        );
+        for name in [
+            "../cover.jpg",
+            "/../cover.jpg",
+            "//grid.DAT",
+            "C:/grid.DAT",
+            r"..\cover.jpg",
+        ] {
+            assert!(read_local_asset(&root, name).is_none());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(parent.join("cover.jpg"), root.join("outside")).unwrap();
+            assert!(read_local_asset(&root, "/outside").is_none());
+        }
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     fn file_ids(medium: &Medium) -> Vec<u32> {

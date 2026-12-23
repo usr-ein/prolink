@@ -132,6 +132,8 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct Vfs {
     entries: BTreeMap<FileHandleKey, Entry>,
+    /// Link Export serves a fixed allow-list of canonical disk paths.
+    indexed: bool,
     /// Names a directory answers a `LOOKUP` for without listing them:
     /// `(directory, the name's bytes as they arrive)` → the path each stands
     /// for. See [`Vfs::alias`].
@@ -143,6 +145,7 @@ impl Vfs {
     pub fn new() -> Self {
         let mut vfs = Self {
             entries: BTreeMap::new(),
+            indexed: false,
             aliases: BTreeMap::new(),
         };
         vfs.insert(
@@ -326,6 +329,58 @@ impl Vfs {
         Ok(mounted)
     }
 
+    /// A computer advertises a single virtual filesystem rooted at `/`. Match
+    /// the absolute paths sent by GET_TRACK_INFO on every host, including
+    /// Windows. Never walk or export the host's root, siblings or database.
+    pub(super) fn link_export<'a>(
+        directory: &Path,
+        tracks: impl Iterator<Item = &'a str>,
+    ) -> std::io::Result<Self> {
+        let root = directory.canonicalize()?;
+        let mut tree = Self::new();
+        tree.indexed = true;
+        let mut skipped = 0usize;
+        for name in tracks {
+            skipped += 1;
+            let Some((parent, leaf)) = split(name) else {
+                continue;
+            };
+            if !name.starts_with('/')
+                || name.contains("//")
+                || name.contains("/./")
+                || !audio_file(Path::new(&leaf))
+            {
+                continue;
+            }
+            let Some(path) = super::medium::local_asset(&root, name) else {
+                continue;
+            };
+            if !audio_file(&path) {
+                continue;
+            }
+            let Ok(meta) = path.metadata() else {
+                continue;
+            };
+            tree.ensure_parents(name);
+            tree.insert(
+                name,
+                Node::Disk {
+                    path,
+                    size: meta.len(),
+                },
+            );
+            tree.add_child(&parent, &leaf);
+            skipped -= 1;
+        }
+        if skipped != 0 {
+            tracing::warn!(
+                skipped,
+                "Link Export tracks unavailable or outside the supported file set"
+            );
+        }
+        Ok(tree)
+    }
+
     /// Let a name no directory lists stand for a file in the tree.
     ///
     /// A player opens a plain medium's file by one `LOOKUP` on the export's
@@ -389,6 +444,41 @@ impl Vfs {
         {
             children.retain(|child| child != name);
         }
+    }
+
+    /// Serve one regular file without adding its siblings to the tree.
+    ///
+    /// The caller selects the trusted file. As for a mounted directory, keep
+    /// the underlying filesystem stable for the lifetime of the export.
+    pub fn mount_file(&mut self, path: &str, disk: &Path) -> std::io::Result<()> {
+        if !path.starts_with('/')
+            || path
+                .split('/')
+                .skip(1)
+                .any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(std::io::Error::other(
+                "expected an absolute virtual file path",
+            ));
+        }
+        let disk = disk.canonicalize()?;
+        let metadata = disk.metadata()?;
+        let Some((parent, name)) = split(path) else {
+            return Err(std::io::Error::other("expected a virtual file path"));
+        };
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        self.ensure_parents(path);
+        self.add_child(&parent, &name);
+        self.insert(
+            path,
+            Node::Disk {
+                path: disk,
+                size: metadata.len(),
+            },
+        );
+        Ok(())
     }
 
     /// Add a file held in memory, creating any directories it needs.
@@ -460,7 +550,14 @@ impl Vfs {
                 let end = start.saturating_add(count).min(data.len());
                 Some(data.get(start..end).unwrap_or_default().to_vec())
             }
-            Node::Disk { path, .. } => Some(read_range(path, offset, count)),
+            Node::Disk { path, .. } => {
+                // A directory replaced with a link after indexing must not
+                // redirect a previously issued handle outside the export.
+                if self.indexed && path.canonicalize().ok()?.as_path() != path {
+                    return None;
+                }
+                Some(read_range(path, offset, count))
+            }
         }
     }
 
@@ -554,6 +651,19 @@ impl Vfs {
             children.push(name.to_owned());
         }
     }
+}
+
+/// A DeviceSQL path alone must not turn a database or settings file into an
+/// audio export. Check both the stored name and the resolved destination.
+fn audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav" | "aif" | "aiff" | "mp3" | "m4a" | "mp4" | "aac" | "flac" | "alac"
+            )
+        })
 }
 
 /// The key two spellings of the same name must agree on.
@@ -802,6 +912,41 @@ mod tests {
     }
 
     #[test]
+    fn computer_export_contains_only_the_listed_recordings() {
+        let (directory, _) = scratch("listed.wav", b"real audio bytes");
+        std::fs::write(directory.join("private.wav"), b"unlisted").unwrap();
+        std::fs::write(directory.join("export.pdb"), b"database").unwrap();
+        let tracks = [
+            "/listed.wav",
+            "/../private.wav",
+            "/C:/Users/private.wav",
+            "/no.wav",
+            "/export.pdb",
+        ];
+        let vfs = Vfs::link_export(&directory, tracks.into_iter()).unwrap();
+        assert_eq!(vfs.read_dir(vfs.root()).unwrap(), &["listed.wav"]);
+        let (file, _) = vfs.lookup(vfs.root(), "LISTED.WAV").unwrap();
+        assert_eq!(vfs.read(file, 5, 5).unwrap(), b"audio");
+        assert!(vfs.resolve(Vfs::handle_for("/private.wav")).is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn computer_export_rejects_symlinks_outside_the_selected_library() {
+        let (directory, listed) = scratch("listed.wav", b"audio");
+        let (other, outside) = scratch("outside.wav", b"private");
+        std::os::unix::fs::symlink(&outside, directory.join("link.wav")).unwrap();
+        let vfs = Vfs::link_export(&directory, ["/listed.wav", "/link.wav"].into_iter()).unwrap();
+        assert!(vfs.lookup(vfs.root(), "link.wav").is_none());
+        std::fs::remove_file(&listed).unwrap();
+        std::os::unix::fs::symlink(&outside, listed).unwrap();
+        assert!(vfs.read(Vfs::handle_for("/listed.wav"), 0, 100).is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
     fn a_mounted_directory_is_walkable() {
         let root = std::env::temp_dir().join(format!("prolink-vfs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -841,6 +986,23 @@ mod tests {
         let path = directory.join(name);
         std::fs::write(&path, contents).expect("write");
         (directory, path)
+    }
+
+    #[test]
+    fn mounting_one_file_leaves_its_siblings_out_of_the_tree() {
+        let (root, track) = scratch("track.wav", b"sample");
+        std::fs::write(root.join("other.wav"), b"private").unwrap();
+        let mut vfs = Vfs::new();
+        for path in ["", "/", "/C/../file", "/C//file", "/C/file/"] {
+            assert!(vfs.mount_file(path, &track).is_err());
+        }
+        assert!(vfs.mount_file("/C/file", &root).is_err());
+        vfs.mount_file("/C/Contents/track.wav", &track).unwrap();
+        let parent = Vfs::handle_for("/C/Contents");
+        let (file, _) = vfs.lookup(parent, "track.wav").unwrap();
+        assert_eq!(vfs.read(file, 2, 3).as_deref(), Some(b"mpl".as_slice()));
+        assert!(vfs.lookup(parent, "other.wav").is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
