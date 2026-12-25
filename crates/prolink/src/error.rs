@@ -9,6 +9,10 @@ use prolink_proto::DeviceNumber;
 /// An error from the Pro DJ Link runtime.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// An RX3 computer-source session could not start or lost its peer.
+    #[error("USB Link Export: {0}")]
+    LinkExport(&'static str),
+
     /// A socket operation failed.
     #[error("{context}: {source}")]
     Io {

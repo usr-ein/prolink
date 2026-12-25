@@ -10,6 +10,7 @@
 
 pub mod dbserver;
 pub mod folder;
+pub mod link_export;
 pub mod medium;
 pub mod nfs;
 pub mod player;

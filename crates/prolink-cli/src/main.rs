@@ -8,13 +8,14 @@
 
 //! Command line tools for the Pioneer Pro DJ Link protocol.
 //!
-//! Every command except `announce`, `serve` and `status --announce` is
-//! **passive**: it transmits nothing on any Pro DJ Link port, so it can be run
-//! beside a live rig without contending for a device number.
+//! The two local diagnostics refuse a network interface. The experimental
+//! RX3 computer source requires a dedicated, explicitly named wired interface.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::io::IsTerminal;
+mod test_deck;
+
+use std::io::{IsTerminal, Write as _};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,9 +35,8 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "prolink", version, about, long_about = None)]
 struct Cli {
-    /// The interface facing the CDJs. Guessed from the link-local address when
-    /// not given, which is right on a single-homed host and a coin toss on a
-    /// multi-homed one.
+    /// The interface facing the CDJs. Required for link-export, unavailable
+    /// for test-deck and virtual-cdj. Other commands can choose automatically.
     #[arg(long, short, global = true)]
     interface: Option<String>,
 
@@ -50,6 +50,40 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Try a demo or a trusted classic USB export on this computer only.
+    ///
+    /// Uses temporary loopback ports. No player announcement or LINK session.
+    TestDeck(test_deck::Args),
+
+    /// Announce idle player 2 to rekordbox in EXPORT mode on this computer.
+    ///
+    /// Sends only to 127.0.0.1. Enabling LINK in rekordbox may share your
+    /// collection on other interfaces. Use an isolated network and disconnect
+    /// LINK in rekordbox separately, even after stopping this command.
+    VirtualCdj {
+        /// Stop after 5 to 120 seconds, or press Ctrl+C to stop sooner.
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u16).range(5..=120))]
+        seconds: u16,
+
+        /// Count top-level categories once. No playlists or tracks are opened.
+        #[arg(long)]
+        root_count: bool,
+    },
+
+    /// Experimental XDJ-RX3 computer source on a dedicated USB Ethernet adapter.
+    ///
+    /// Requires --interface and a classic export. Recordbox provides the
+    /// separate MIDI activation. Never use this on a shared network.
+    LinkExport {
+        /// Root of the disposable classic export with PIONEER/rekordbox/export.pdb.
+        #[arg(long)]
+        usb: PathBuf,
+
+        /// Stop when the supervising process closes its input pipe.
+        #[arg(long)]
+        stop_on_stdin_eof: bool,
+    },
+
     /// List the network interfaces that could carry Pro DJ Link traffic.
     Interfaces,
 
@@ -273,7 +307,15 @@ fn maybe_hex(text: &str) -> Result<u8, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_tracing(cli.verbose);
+    // The client logs decoded menu rows at trace level. Keep the root
+    // check count-only even with RUST_LOG=trace. The RX3 supervisor also
+    // expects only the two lifecycle messages on standard output.
+    if !matches!(
+        &cli.command,
+        Command::VirtualCdj { .. } | Command::TestDeck(_) | Command::LinkExport { .. }
+    ) {
+        init_tracing(cli.verbose);
+    }
 
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -306,53 +348,70 @@ fn init_tracing(verbosity: u8) {
 
 type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
+async fn virtual_cdj(seconds: u16, root_count: bool) -> Result<(), BoxedError> {
+    eprintln!(
+        "If you enable LINK, disconnect it manually in rekordbox. LINK may share the collection on your network."
+    );
+    tokio::select! {
+        result = prolink::local_cdj::run(seconds, root_count, |event| println!("{event}")) => {
+            result?;
+        }
+        stop = tokio::signal::ctrl_c() => stop?,
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), BoxedError> {
-    match cli.command {
+    if cli.interface.is_some()
+        && matches!(
+            &cli.command,
+            Command::VirtualCdj { .. } | Command::TestDeck(_)
+        )
+    {
+        return Err("Omit --interface for a loopback session.".into());
+    }
+    dispatch(cli.command, cli.interface.as_deref()).await
+}
+
+async fn dispatch(command: Command, adapter: Option<&str>) -> Result<(), BoxedError> {
+    let interface = || choose_interface(adapter);
+    let duration = Duration::from_secs_f32;
+    match command {
+        Command::TestDeck(args) => test_deck::run(args).await,
+        Command::VirtualCdj {
+            seconds,
+            root_count,
+        } => virtual_cdj(seconds, root_count).await,
+        Command::LinkExport {
+            usb,
+            stop_on_stdin_eof,
+        } => link_export(adapter, &usb, stop_on_stdin_eof).await,
         Command::Interfaces => list_interfaces(),
         Command::Devices { watch, seconds } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            watch_devices(interface, watch, Duration::from_secs_f32(seconds)).await
+            watch_devices(interface()?, watch, duration(seconds)).await
         }
         Command::Status {
             watch,
             seconds,
             announce,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            watch_status(interface, watch, Duration::from_secs_f32(seconds), announce).await
-        }
+        } => watch_status(interface()?, watch, duration(seconds), announce).await,
         Command::Announce {
             claim,
             number,
             name,
             generation,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            announce(interface, claim, number, &name, generation).await
-        }
+        } => announce(interface()?, claim, number, &name, generation).await,
         Command::Media {
             seconds,
             claim,
             number,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
-            list_media(interface, Duration::from_secs_f32(seconds), claim, number).await
-        }
-        Command::Rpcinfo { address } => {
-            rpcinfo(
-                address,
-                choose_interface(cli.interface.as_deref()).ok().as_ref(),
-            )
-            .await
-        }
+        } => list_media(interface()?, duration(seconds), claim, number).await,
+        Command::Rpcinfo { address } => rpcinfo(address, interface().ok().as_ref()).await,
         Command::PullDb {
             address,
             slot,
             output,
-        } => {
-            let interface = choose_interface(cli.interface.as_deref()).ok();
-            pull_db(address, slot, output.as_deref(), interface.as_ref()).await
-        }
+        } => pull_db(address, slot, output.as_deref(), interface().ok().as_ref()).await,
         Command::Browse {
             address,
             slot,
@@ -361,9 +420,8 @@ async fn run(cli: Cli) -> Result<(), BoxedError> {
             track,
             number,
         } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
             browse(
-                interface,
+                interface()?,
                 address,
                 slot,
                 BrowseWhat {
@@ -383,9 +441,8 @@ async fn run(cli: Cli) -> Result<(), BoxedError> {
             generation,
             portmap_port,
         } => {
-            let interface = choose_interface(cli.interface.as_deref())?;
             serve(
-                interface,
+                interface()?,
                 usb.as_deref(),
                 sd.as_deref(),
                 number,
@@ -1241,4 +1298,170 @@ async fn announce(
 
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+fn stdin_owner(enabled: bool) -> std::io::Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("prolink-share-owner".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = sender.send(());
+        })?;
+    Ok(Some(receiver))
+}
+
+async fn wait_for_owner(owner: Option<tokio::sync::oneshot::Receiver<()>>) {
+    if let Some(owner) = owner {
+        let _ = owner.await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn link_export(
+    interface: Option<&str>,
+    usb: &std::path::Path,
+    stop_on_stdin_eof: bool,
+) -> Result<(), BoxedError> {
+    let name = interface
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("link-export requires --interface with the dedicated RX3 USB adapter name")?;
+    let owner = stdin_owner(stop_on_stdin_eof)?;
+    let mut source = prolink::serve::link_export::LinkExport::start(name, usb).await?;
+    // The MIDI lease starts only after the entire source can answer. This
+    // line does not assert that an RX3 has joined, browsed or played audio.
+    println!("LINK_EXPORT_READY");
+    std::io::stdout().flush()?;
+    let result: Result<(), BoxedError> = tokio::select! {
+        result = source.run() => result.map_err(Into::into),
+        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+        () = wait_for_owner(owner) => Ok(()),
+    };
+    source.shutdown().await;
+    result?;
+    println!("LINK_EXPORT_STOPPED");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn link_export_never_chooses_a_default_adapter() {
+    let args = Cli::try_parse_from([
+        "prolink",
+        "--interface",
+        "rx3",
+        "link-export",
+        "--usb",
+        "snapshot",
+        "--stop-on-stdin-eof",
+    ])
+    .unwrap();
+    assert_eq!(args.interface.as_deref(), Some("rx3"));
+    assert!(
+        matches!(
+            args.command,
+            Command::LinkExport {
+                stop_on_stdin_eof: true,
+                ..
+            }
+        ),
+        "the supervised command must retain its parent lifetime guard"
+    );
+    assert!(
+        Cli::try_parse_from(["prolink", "link-export"]).is_err(),
+        "export required"
+    );
+    let error = link_export(None, std::path::Path::new("snapshot"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("--interface"),
+        "fail before opening media or sockets"
+    );
+}
+
+#[cfg(test)]
+mod local_diagnostics {
+    use super::*;
+
+    #[test]
+    fn virtual_cdj_defaults_to_a_short_announcement_without_library_access() {
+        let options = Cli::try_parse_from(["prolink", "virtual-cdj"]).unwrap();
+        assert!(matches!(
+            options.command,
+            Command::VirtualCdj {
+                seconds: 45,
+                root_count: false,
+            }
+        ));
+        for (value, expected) in [("5", 5), ("120", 120)] {
+            let options =
+                Cli::try_parse_from(["prolink", "virtual-cdj", "--root-count", "--seconds", value])
+                    .unwrap();
+            assert!(matches!(
+                options.command,
+                Command::VirtualCdj { seconds, root_count: true } if seconds == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn virtual_cdj_rejects_out_of_range_durations_and_remote_targets() {
+        for option in [
+            "--seconds=4",
+            "--seconds=121",
+            "--seconds=5.5",
+            "--seconds=-5",
+            "--target=192.0.2.5",
+            "192.0.2.5",
+            "--track=1",
+            "--number=1",
+        ] {
+            assert!(
+                Cli::try_parse_from(["prolink", "virtual-cdj", option]).is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_cdj_refuses_an_interface_on_either_side_of_the_command() {
+        for args in [
+            ["prolink", "--interface", "Ethernet", "virtual-cdj"],
+            ["prolink", "virtual-cdj", "-i", "Ethernet"],
+        ] {
+            let error = run(Cli::try_parse_from(args).unwrap()).await.unwrap_err();
+            assert!(error.to_string().contains("Omit --interface"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deck_requires_one_source_and_rejects_an_interface() {
+        for args in [
+            vec!["prolink", "test-deck"],
+            vec!["prolink", "test-deck", "--demo", "export"],
+            vec![
+                "prolink",
+                "test-deck",
+                "--demo",
+                "--track",
+                "1",
+                "--search",
+                "DJ",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for args in [
+            ["prolink", "-i", "Ethernet", "test-deck", "--demo"],
+            ["prolink", "test-deck", "--demo", "--interface", "Ethernet"],
+        ] {
+            let error = run(Cli::try_parse_from(args).unwrap()).await.unwrap_err();
+            assert!(error.to_string().contains("Omit --interface"), "{error}");
+        }
+    }
 }

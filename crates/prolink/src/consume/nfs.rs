@@ -483,6 +483,20 @@ impl NfsClient {
         // link-local segment there is no route to put that right afterwards.
         let local = interface.map_or(Ipv4Addr::UNSPECIFIED, |interface| interface.ip);
         let socket = socket::bind_at(local, 0, interface)?;
+        Self::connect_socket(peer, socket, config).await
+    }
+
+    /// Connect to a diagnostic RPC server using IPv4 loopback only.
+    pub async fn connect_loopback(portmap_port: u16) -> Result<Self> {
+        let socket = socket::bind_exclusive(Ipv4Addr::LOCALHOST, 0, None)?;
+        let config = NfsConfig {
+            portmap_port,
+            ..NfsConfig::default()
+        };
+        Self::connect_socket(Ipv4Addr::LOCALHOST, socket, config).await
+    }
+
+    async fn connect_socket(peer: Ipv4Addr, socket: UdpSocket, config: NfsConfig) -> Result<Self> {
         let mut client = Self {
             socket,
             peer,

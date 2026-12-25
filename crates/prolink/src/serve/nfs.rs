@@ -83,6 +83,7 @@
 mod answer;
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock};
 
 use prolink_proto::rpc::{mount, nfs2, portmap};
@@ -99,6 +100,10 @@ use crate::{Error, Result};
 use answer::{Dispatcher, Service};
 
 pub use answer::Mount;
+
+/// Computer-role Link Export uses an unprivileged portmapper instead of the
+/// player-role one on UDP 111. See chrisle/rbxport, `rbl-nfs`, cbca3116.
+const LINK_EXPORT_PORTMAP: u16 = 50_111;
 
 /// How many calls may be in flight at once.
 ///
@@ -138,7 +143,7 @@ const ALREADY_HELD: &str = "another RPC server already holds it — on Linux tha
 /// Where the three servers are answering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ports {
-    /// The portmapper. 111, or a player will never look (F46).
+    /// The portmapper. UDP 111 for a player and 50111 for a computer.
     pub portmap: u16,
     /// mountd. 48276 when it was free.
     pub mount: u16,
@@ -147,7 +152,7 @@ pub struct Ports {
 }
 
 impl Ports {
-    /// Whether real hardware can find these.
+    /// Whether real hardware can find these on a player-role source.
     ///
     /// False means the portmapper is not on 111, and a deck will retry
     /// `GETPORT` for ever rather than fall back to the well-known ports (F46) —
@@ -242,7 +247,77 @@ impl NfsServer {
             );
         }
 
-        let dispatcher = Arc::new(Dispatcher::new(vfs, ports));
+        Ok(Self::start_sockets(vfs, ports, portmap, mount, nfs, None))
+    }
+
+    /// Share only tracks referenced by a classic DeviceSQL export. Bind the
+    /// selected USB adapter's address and answer only its joined player.
+    /// `peer` is the IPv4 address as a `u32`, or zero while disconnected.
+    /// Call from a Tokio runtime. Indexing touches disk, so prepare this
+    /// before starting the timed join.
+    pub(super) fn start_link_export(
+        medium: &crate::serve::Medium,
+        interface: &Interface,
+        peer: Arc<AtomicU32>,
+    ) -> Result<Self> {
+        let root = medium.root().ok_or(Error::NothingToServe)?;
+        let tracks = medium
+            .library()
+            .tracks
+            .values()
+            .map(|track| track.file_path.as_str());
+        let tree =
+            Vfs::link_export(root, tracks).map_err(Error::io("indexing Link Export tracks"))?;
+        if tree.is_empty() {
+            return Err(Error::NoMusic {
+                path: root.to_path_buf(),
+            });
+        }
+        let bind = |port| socket::bind_exclusive(interface.ip, port, Some(interface));
+        let portmap = bind(LINK_EXPORT_PORTMAP)?;
+        let mount = bind(0)?;
+        let nfs = bind(nfs2::PORT).or_else(|_| bind(0))?;
+        let ports = Ports {
+            portmap: LINK_EXPORT_PORTMAP,
+            mount: port_of(&mount)?,
+            nfs: port_of(&nfs)?,
+        };
+        Ok(Self::start_sockets(
+            Arc::new(RwLock::new(tree)),
+            ports,
+            portmap,
+            mount,
+            nfs,
+            Some(peer),
+        ))
+    }
+
+    /// Run the production RPC handlers over IPv4 loopback only.
+    ///
+    /// All three ports are ephemeral. No physical adapter, elevated port,
+    /// or player announcement is needed. Call from a Tokio runtime.
+    pub fn start_loopback(vfs: Arc<RwLock<Vfs>>) -> Result<Self> {
+        let bind = || socket::bind_exclusive(Ipv4Addr::LOCALHOST, 0, None);
+        let (portmap, mount, nfs) = (bind()?, bind()?, bind()?);
+        let ports = Ports {
+            portmap: port_of(&portmap)?,
+            mount: port_of(&mount)?,
+            nfs: port_of(&nfs)?,
+        };
+        Ok(Self::start_sockets(vfs, ports, portmap, mount, nfs, None))
+    }
+
+    fn start_sockets(
+        vfs: Arc<RwLock<Vfs>>,
+        ports: Ports,
+        portmap: UdpSocket,
+        mount: UdpSocket,
+        nfs: UdpSocket,
+        peer: Option<Arc<AtomicU32>>,
+    ) -> Self {
+        let mut dispatcher = Dispatcher::new(vfs, ports);
+        dispatcher.link_peer = peer;
+        let dispatcher = Arc::new(dispatcher);
         let limit = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
         let tasks = [
             (portmap, Service::Portmap),
@@ -260,11 +335,11 @@ impl NfsServer {
         })
         .collect();
 
-        Ok(Self {
+        Self {
             ports,
             dispatcher,
             tasks,
-        })
+        }
     }
 
     /// Where the three servers ended up.
@@ -278,6 +353,16 @@ impl NfsServer {
     /// whole link-local subnet, so nothing here decides who may read what.
     pub fn mounts(&self) -> Vec<Mount> {
         self.dispatcher.mounts()
+    }
+
+    /// Stop receiving new calls and wait for the listeners to release their sockets.
+    pub async fn shutdown(mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
     }
 }
 
@@ -307,6 +392,9 @@ fn listen(
                 }
             };
             let SocketAddr::V4(from) = from else { continue };
+            if !dispatcher.allows(*from.ip()) {
+                continue;
+            }
             let Some(datagram) = buffer.get(..len) else {
                 continue;
             };
@@ -319,19 +407,34 @@ fn listen(
 
             let datagram = datagram.to_vec();
             let dispatcher = Arc::clone(&dispatcher);
-            let socket = Arc::clone(&socket);
+            let socket = Arc::downgrade(&socket);
             tokio::spawn(async move {
                 let _permit = permit;
                 // On a blocking thread: a READ is a disk seek, and this
                 // runtime is also emitting the status packets that keep us on
                 // the network.
+                let handler = Arc::clone(&dispatcher);
                 let answered = tokio::task::spawn_blocking(move || {
-                    dispatcher.answer(service, &datagram, *from.ip())
+                    handler.answer(service, &datagram, *from.ip())
                 })
                 .await;
+                let Some(socket) = socket.upgrade() else {
+                    return;
+                };
                 match answered {
                     Ok(Some(reply)) => {
-                        if let Err(error) = socket.send_to(&reply, SocketAddr::V4(from)).await {
+                        let sent = if dispatcher.link_peer.is_some() {
+                            // Recheck after the disk read. Never keep the RX3
+                            // socket alive awaiting capacity after revocation.
+                            // UDP clients already retry dropped datagrams.
+                            if !dispatcher.allows(*from.ip()) {
+                                return;
+                            }
+                            socket.try_send_to(&reply, SocketAddr::V4(from))
+                        } else {
+                            socket.send_to(&reply, SocketAddr::V4(from)).await
+                        };
+                        if let Err(error) = sent {
                             warn!(%error, %from, "reply not sent");
                         }
                     }
@@ -493,6 +596,51 @@ mod tests {
         let server = NfsServer::start(vfs, ephemeral())
             .await
             .expect("ephemeral ports need no privileges");
+        stream_from(&server, mount::EXPORT_USB, &audio).await;
+    }
+
+    #[tokio::test]
+    async fn a_joined_player_can_stream_from_the_computer_root() {
+        let mut tree = Vfs::new();
+        let audio: Vec<u8> = (0..=255u8).cycle().take(19_211).collect();
+        tree.add_file("/Contents/GESAFFELSTEIN/track.mp3", audio.clone());
+        let bind = || socket::bind_exclusive(Ipv4Addr::LOCALHOST, 0, None).unwrap();
+        let (portmap, mount, nfs) = (bind(), bind(), bind());
+        let ports = Ports {
+            portmap: port_of(&portmap).unwrap(),
+            mount: port_of(&mount).unwrap(),
+            nfs: port_of(&nfs).unwrap(),
+        };
+        let peer = Arc::new(AtomicU32::new(u32::from(Ipv4Addr::LOCALHOST)));
+        let server = NfsServer::start_sockets(
+            Arc::new(RwLock::new(tree)),
+            ports,
+            portmap,
+            mount,
+            nfs,
+            Some(Arc::clone(&peer)),
+        );
+        stream_from(&server, "/", &audio).await;
+        // Cancelling the owner's run revokes the grant even while the
+        // server is still bound. No new NFS call should receive a reply.
+        let client = bind();
+        let null = encode(Program::NFS, nfs2::VERSION, nfs2::Proc::NULL.0, &[], 9);
+        assert_eq!(round_trip(&client, ports.nfs, &null).await.len(), 24);
+        peer.store(0, std::sync::atomic::Ordering::Release);
+        client.send_to(&null, at(ports.nfs)).await.unwrap();
+        let mut reply = [0; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client.recv_from(&mut reply))
+                .await
+                .is_err()
+        );
+        server.shutdown().await;
+        for port in [ports.portmap, ports.mount, ports.nfs] {
+            socket::bind_exclusive(Ipv4Addr::LOCALHOST, port, None).expect("listeners released");
+        }
+    }
+
+    async fn stream_from(server: &NfsServer, export: &str, audio: &[u8]) {
         let ports = server.ports();
         assert!(
             !ports.is_discoverable(),
@@ -519,19 +667,19 @@ mod tests {
             portmap::Response::GetPort(Some(ports.mount)),
         );
 
-        // 2. Mount the USB export.
+        // 2. Mount the chosen export.
         let mnt = encode(
             Program::MOUNT,
             mount::VERSION,
             mount::Proc::MNT.0,
-            &mount::Request::Mnt(Utf16LeString::new(mount::EXPORT_USB)).encode_arguments(),
+            &mount::Request::Mnt(Utf16LeString::new(export)).encode_arguments(),
             2,
         );
         let reply = round_trip(&client, ports.mount, &mnt).await;
         let mount::Response::Mnt(Ok(root)) =
             mount::Response::parse(mount::Proc::MNT, &results(&reply)).unwrap()
         else {
-            panic!("the USB export must mount");
+            panic!("the {export} export must mount");
         };
         assert_eq!(server.mounts().len(), 1, "and the server remembers it");
 

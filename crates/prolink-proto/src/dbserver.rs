@@ -1206,12 +1206,44 @@ impl Message {
     /// is not speaking this protocol, and since there is no frame boundary to
     /// resynchronise on, the only remedy is to drop the connection.
     pub fn decode(data: &[u8]) -> Result<(Self, usize)> {
+        Self::decode_frame(data, None)
+    }
+
+    /// Decode a reply to the given request on a client connection.
+    ///
+    /// rekordbox 7.3.0 sends unpadded argument tags for the introduction,
+    /// root acknowledgement and menu boundaries. The returned length is the
+    /// number of bytes received. Re-encoding uses the standard padded form.
+    /// Callers still match the transaction ID. Servers use [`Self::decode`].
+    pub fn decode_reply(data: &[u8], request: MessageKind) -> Result<(Self, usize)> {
+        Self::decode_frame(data, Some(request))
+    }
+
+    fn decode_frame(data: &[u8], request: Option<MessageKind>) -> Result<(Self, usize)> {
         let mut reader = Reader::new(data);
         reader.magic()?;
         let transaction_id = reader.tagged_u32("transaction id")?;
         let kind = MessageKind(reader.tagged_u16("message type")?);
         let count = usize::from(reader.tagged_u8("argument count")?);
-        let tags = reader.arg_tag_blob()?;
+        let setup = transaction_id == SETUP_TRANSACTION_ID;
+        let compact = matches!(
+            (request, kind, count, setup),
+            (Some(MessageKind::INTRODUCE), MessageKind::SUCCESS, 2, true)
+                | (Some(MessageKind::MENU_ROOT), MessageKind::SUCCESS, 2, false)
+                | (
+                    Some(MessageKind::RENDER_MENU),
+                    MessageKind::MENU_HEADER,
+                    2,
+                    false
+                )
+                | (
+                    Some(MessageKind::RENDER_MENU),
+                    MessageKind::MENU_FOOTER,
+                    0,
+                    false
+                )
+        );
+        let tags = reader.arg_tag_blob(compact.then_some(count))?;
 
         if count > Arguments::MAX {
             return Err(Error::malformed(
@@ -1235,6 +1267,19 @@ impl Message {
             fields.push(field);
         }
 
+        if tags.len() == 2 {
+            let valid = match (request, fields.as_slice()) {
+                (Some(MessageKind::INTRODUCE), [Field::U32(0), Field::U32(1..=255)])
+                | (Some(MessageKind::RENDER_MENU), [Field::U32(1), Field::U32(0)]) => true,
+                (Some(MessageKind::MENU_ROOT), [Field::U32(echo), Field::U32(_)]) => {
+                    *echo == u32::from(MessageKind::MENU_ROOT.0)
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::malformed(22, "invalid compact reply fields"));
+            }
+        }
         let args = Arguments::new(fields).unwrap_or_default();
         let consumed = reader.position();
         Ok((
@@ -1254,21 +1299,81 @@ impl Message {
     /// decode-then-encode reproduces a captured message byte for byte and
     /// encode-then-decode reproduces the message.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + 8 * self.args.len());
+        Self::encode_fields(
+            self.transaction_id,
+            self.kind,
+            self.args.as_slice(),
+            ARG_TAG_BLOB_LEN,
+        )
+    }
+
+    /// Decode a request addressed to a computer. In addition to the original
+    /// padded header, Link Export uses exactly one tag per argument. Keep the
+    /// twelve-argument request bound. Only outgoing extended rows need more.
+    /// Wire reference: chrisle/rbxport, `rbl-dbserver`, cbca3116.
+    pub fn decode_link_request(data: &[u8]) -> Result<(Self, usize)> {
+        let mut reader = Reader::new(data);
+        reader.magic()?;
+        let transaction = reader.tagged_u32("transaction id")?;
+        let kind = MessageKind(reader.tagged_u16("message type")?);
+        let count = usize::from(reader.tagged_u8("argument count")?);
+        reader.expect_tag(FieldTag::BLOB, "argument tags")?;
+        let width = usize::try_from(reader.u32()?).unwrap_or(usize::MAX);
+        if width == ARG_TAG_BLOB_LEN {
+            return Self::decode(data);
+        }
+        if width != count || count > Arguments::MAX {
+            return Err(Error::malformed(14, "invalid Link Export argument count"));
+        }
+        let tags = reader.take(width)?;
+        let mut fields = Vec::with_capacity(count);
+        let mut previous = 1;
+        for (index, &tag) in tags.iter().enumerate() {
+            let field = if ArgTag(tag) == ArgTag::BLOB && previous == 0 {
+                Field::Blob(Vec::new())
+            } else {
+                reader.field(ArgTag(tag), index)?
+            };
+            previous = field.presence_value();
+            fields.push(field);
+        }
+        Ok((
+            Self::new(transaction, kind, Arguments(fields)),
+            reader.position(),
+        ))
+    }
+
+    /// Encode a Link Export reply with an unpadded tag list.
+    pub fn encode_link_reply(&self) -> Vec<u8> {
+        Self::encode_fields(
+            self.transaction_id,
+            self.kind,
+            self.args.as_slice(),
+            self.args.len(),
+        )
+    }
+
+    fn encode_fields(
+        transaction: u32,
+        kind: MessageKind,
+        fields: &[Field],
+        width: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN + 8 * fields.len());
         Field::U32(MAGIC).write(&mut out);
-        Field::U32(self.transaction_id).write(&mut out);
-        Field::U16(self.kind.0).write(&mut out);
-        let count = u8::try_from(self.args.len()).unwrap_or(0);
+        Field::U32(transaction).write(&mut out);
+        Field::U16(kind.0).write(&mut out);
+        let count = u8::try_from(fields.len()).unwrap_or(0);
         Field::U8(count).write(&mut out);
 
-        let mut tags = [0u8; ARG_TAG_BLOB_LEN];
-        for (slot, field) in tags.iter_mut().zip(self.args.as_slice()) {
+        let mut tags = vec![0u8; width];
+        for (slot, field) in tags.iter_mut().zip(fields) {
             *slot = field.arg_tag().0;
         }
-        Field::Blob(tags.to_vec()).write(&mut out);
+        Field::Blob(tags).write(&mut out);
 
         let mut previous = 1u32;
-        for field in self.args.as_slice() {
+        for field in fields {
             let omitted = previous == 0 && matches!(field, Field::Blob(blob) if blob.is_empty());
             if !omitted {
                 field.write(&mut out);
@@ -1606,11 +1711,20 @@ impl<'a> Reader<'a> {
         self.u32()
     }
 
-    /// The header's twelve-byte argument-tag blob.
-    fn arg_tag_blob(&mut self) -> Result<&'a [u8]> {
+    /// Desktop peers can omit padding on a limited set of replies.
+    fn arg_tag_blob(&mut self, compact_len: Option<usize>) -> Result<&'a [u8]> {
         let at = self.pos;
         self.expect_tag(FieldTag::BLOB, "argument tags")?;
         let length = self.u32()?;
+        if let Some(count) = compact_len
+            && usize::try_from(length) == Ok(count)
+        {
+            let tags = self.take(count)?;
+            if !tags.iter().all(|tag| *tag == ArgTag::U32.0) {
+                return Err(Error::malformed(at, "expected UInt32 reply tags"));
+            }
+            return Ok(tags);
+        }
         if length != u32::try_from(ARG_TAG_BLOB_LEN).unwrap_or(u32::MAX) {
             return Err(Error::malformed(
                 at,
@@ -2148,6 +2262,20 @@ impl MenuItem {
             key_index: message.number(11).unwrap_or(0),
         })
     }
+
+    /// Encode the sixteen-field menu row negotiated by the two-argument
+    /// Link Export setup. The additional key and BPM fields are absent on
+    /// player-to-player connections. See chrisle/rbxport, `rbl-dbserver/src/item.rs`.
+    pub fn encode_link_row(&self, transaction: u32, key_id: u32, key: &str, tempo: u32) -> Vec<u8> {
+        let mut fields = self.to_message(transaction).args.0;
+        fields.extend([
+            Field::U32(key_id),
+            Field::U32(label_bytes(key)),
+            Field::from(key),
+            Field::U32(tempo),
+        ]);
+        Message::encode_fields(transaction, MessageKind::MENU_ITEM, &fields, fields.len())
+    }
 }
 
 // -- the root menu --------------------------------------------------------
@@ -2573,6 +2701,38 @@ mod tests {
 
     fn browsable(number: u8) -> BrowsableDeviceNumber {
         BrowsableDeviceNumber::new(number).expect("a browsable device number")
+    }
+
+    #[test]
+    fn compact_setup_is_opt_in_and_does_not_consume_the_next_frame() {
+        // Synthetic two-argument computer setup, using the measured tag widths.
+        let setup = hex("11872349ae11fffffffe1000000f021400000002060611000000011100000014");
+        let (message, used) = Message::decode_link_request(&setup.repeat(2)).unwrap();
+        assert_eq!(used, setup.len());
+        assert_eq!(message.number(1), Some(20));
+        assert_eq!(message.encode_link_reply(), setup);
+        assert!(Message::decode(&setup).is_err());
+        assert_eq!(
+            Message::decode_link_request(&message.encode()).unwrap().0,
+            message
+        );
+        for n in 0..used {
+            assert!(
+                Message::decode_link_request(&setup[..n])
+                    .unwrap_err()
+                    .is_truncated()
+            );
+        }
+    }
+
+    #[test]
+    fn computer_render_extends_only_the_outgoing_row() {
+        let row = MenuItem::named(1, ItemType::TRACK_TITLE, "Title");
+        let bytes = row.encode_link_row(7, 3, "Am", 12_000);
+        assert_eq!(&bytes[14..20], &[16, 0x14, 0, 0, 0, 16]);
+        assert_eq!(&bytes[32..36], &[6, 6, 2, 6]);
+        assert!(bytes.ends_with(&[0x11, 0, 0, 0x2e, 0xe0]));
+        assert_eq!(row.to_message(7).args.len(), 12);
     }
 
     // -- captured messages ------------------------------------------------
@@ -3466,6 +3626,112 @@ mod tests {
     }
 
     // -- builders ---------------------------------------------------------
+
+    #[test]
+    fn compact_introduction_consumes_only_its_frame() {
+        // Synthetic setup success for player 2. Same fields as INTRODUCE_REPLY
+        // above, with two tag bytes instead of the hardware padding.
+        let mut wire = hex("11872349ae11fffffffe1040000f021400000002060611000000001100000002");
+        for end in 0..wire.len() {
+            let error = Message::decode_reply(&wire[..end], MessageKind::INTRODUCE).unwrap_err();
+            assert!(error.is_truncated(), "prefix of {end} bytes gave {error}");
+        }
+        assert!(
+            Message::decode(&wire).is_err(),
+            "the standard decoder must reject compact introductions"
+        );
+        let length = wire.len();
+        wire.extend(hex(MENU_CLOSE));
+        let (reply, used) = Message::decode_reply(&wire, MessageKind::INTRODUCE).unwrap();
+        assert_eq!(used, length, "leave the next frame in the buffer");
+        assert_eq!(reply, Message::introduce_reply(device(2)));
+        assert_eq!(reply.encode(), hex(INTRODUCE_REPLY), "keep padded output");
+        assert_eq!(
+            Message::decode(&wire[used..]).unwrap().0.kind,
+            MessageKind::MENU_CLOSE
+        );
+        let padded = hex(INTRODUCE_REPLY);
+        assert_eq!(
+            Message::decode_reply(&padded, MessageKind::INTRODUCE).unwrap(),
+            (reply, padded.len())
+        );
+    }
+
+    #[test]
+    fn compact_menu_frames_require_the_matching_request() {
+        let tx = FIRST_TRANSACTION_ID;
+        for (reply, request) in [
+            (
+                Message::success(tx, MessageKind::MENU_ROOT, 8),
+                MessageKind::MENU_ROOT,
+            ),
+            (Message::menu_header(tx), MessageKind::RENDER_MENU),
+            (Message::menu_footer(tx), MessageKind::RENDER_MENU),
+        ] {
+            let mut bytes = reply.encode();
+            bytes[19] = bytes[14];
+            bytes.drain(20 + reply.args.len()..32);
+            assert!(
+                Message::decode(&bytes).is_err(),
+                "inbound requests stay strict"
+            );
+            assert!(
+                Message::decode_reply(&bytes, MessageKind::GET_ARTWORK).is_err(),
+                "unrelated replies stay strict"
+            );
+            for end in 0..bytes.len() {
+                let error = Message::decode_reply(&bytes[..end], request).unwrap_err();
+                assert!(error.is_truncated(), "prefix of {end} bytes gave {error}");
+            }
+            let length = bytes.len();
+            bytes.extend(hex(MENU_CLOSE));
+            assert_eq!(
+                Message::decode_reply(&bytes, request).unwrap(),
+                (reply, length)
+            );
+        }
+        let mut wrong = hex("11872349ae11038000011040000f021400000002060611000010011100000008");
+        assert!(
+            Message::decode_reply(&wrong, MessageKind::MENU_ROOT).is_err(),
+            "wrong request echo"
+        );
+        wrong[26] = 0;
+        wrong[19] = 1;
+        assert!(
+            Message::decode_reply(&wrong, MessageKind::MENU_ROOT).is_err(),
+            "incomplete tag list"
+        );
+    }
+
+    #[test]
+    fn compact_introduction_checks_header_types_echo_and_device() {
+        let valid = hex("11872349ae11fffffffe1040000f021400000002060611000000001100000002");
+        for (at, value) in [
+            (9, 1),
+            (11, 0x41),
+            (14, 1),
+            (14, 3),
+            (19, 0),
+            (19, 1),
+            (19, 3),
+            (19, 13),
+            (20, 0xff),
+            (21, 0),
+            (22, 0x10),
+            (26, 1),
+            (27, 0x0f),
+            (30, 1),
+            (31, 0),
+        ] {
+            let mut changed = valid.clone();
+            changed[at] = value;
+            let error = Message::decode_reply(&changed, MessageKind::INTRODUCE).unwrap_err();
+            assert!(
+                matches!(error, Error::Malformed { .. }),
+                "offset {at} gave {error}"
+            );
+        }
+    }
 
     #[test]
     fn a_built_introduce_matches_a_real_one() {

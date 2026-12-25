@@ -78,6 +78,7 @@
 //! from a medium that has since been ejected.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use prolink_proto::rpc::nfs2::{
@@ -205,6 +206,8 @@ pub(crate) struct Dispatcher {
     vfs: Arc<RwLock<Vfs>>,
     ports: Ports,
     mounts: Mutex<Vec<Mount>>,
+    /// Present only in computer role. Zero means no player has joined.
+    pub(super) link_peer: Option<Arc<AtomicU32>>,
 }
 
 impl Dispatcher {
@@ -214,7 +217,14 @@ impl Dispatcher {
             vfs,
             ports,
             mounts: Mutex::new(Vec::new()),
+            link_peer: None,
         }
+    }
+
+    pub(super) fn allows(&self, ip: Ipv4Addr) -> bool {
+        self.link_peer.as_ref().is_none_or(|peer| {
+            !ip.is_unspecified() && peer.load(Ordering::Acquire) == u32::from(ip)
+        })
     }
 
     /// The exports peers currently hold open.
@@ -233,6 +243,9 @@ impl Dispatcher {
         datagram: &[u8],
         peer: Ipv4Addr,
     ) -> Option<Vec<u8>> {
+        if !self.allows(peer) {
+            return None;
+        }
         let call = match Call::parse(datagram) {
             Ok(call) => call,
             Err(error) => {
@@ -400,6 +413,9 @@ impl Dispatcher {
     /// bytes (F28), so two media sharing a root would be indistinguishable
     /// afterwards.
     fn root_of(&self, export: &str) -> Option<FileHandle> {
+        if self.link_peer.is_some() {
+            return (export == "/").then(|| self.vfs().root());
+        }
         let slot = ServedSlot::new(mount::slot_for_export(export)?)?;
         let handle = Vfs::handle_for(&subtree(slot));
         self.vfs()
@@ -410,6 +426,9 @@ impl Dispatcher {
 
     /// The exports on offer: a slot appears exactly when its subtree is there.
     fn exports(&self) -> Vec<mount::Export> {
+        if self.link_peer.is_some() {
+            return vec![mount::Export::new("/", &[mount::Export::LINK_LOCAL_SUBNET])];
+        }
         let vfs = self.vfs();
         [ServedSlot::SD, ServedSlot::USB]
             .into_iter()
@@ -687,6 +706,27 @@ mod tests {
         vfs.add_file("/C/PIONEER/rekordbox/export.pdb", b"usb".to_vec());
         vfs.add_file("/B/PIONEER/rekordbox/export.pdb", b"sd".to_vec());
         Dispatcher::new(Arc::new(RwLock::new(vfs)), PORTS)
+    }
+
+    #[test]
+    fn link_export_serves_a_virtual_root_only_to_the_live_peer() {
+        let peer = Arc::new(AtomicU32::new(0));
+        let mut server = served();
+        server.link_peer = Some(Arc::clone(&peer));
+        let request = hex(CAPTURED_GETPORT_MOUNTD);
+        let query = |ip| server.answer(Service::Portmap, &request, ip);
+        assert!(query(PEER).is_none());
+        peer.store(u32::from(PEER), Ordering::Release);
+        assert!(query(PEER).is_some());
+        assert!(query(Ipv4Addr::LOCALHOST).is_none());
+        assert_eq!(
+            server.exports(),
+            [mount::Export::new("/", &[mount::Export::LINK_LOCAL_SUBNET])]
+        );
+        assert_eq!(server.root_of("/"), Some(Vfs::handle_for("/")));
+        assert_eq!(server.root_of("/C/"), None);
+        peer.store(0, Ordering::Release);
+        assert!(query(PEER).is_none());
     }
 
     /// Decode a hex literal, ignoring whitespace so a captured datagram can be

@@ -34,6 +34,19 @@ answered as before.
   until a cable is plugged in, and is a player there and nowhere else: with
   no cable it was one on its Wi-Fi, the next best guess.
 
+### Local tests and experimental USB Link Export
+
+- `test-deck` browses a synthetic library or a trusted classic export over
+  loopback. The regression suite checks complete beat grid replies for
+  signed edits and cleared mirrors.
+- `virtual-cdj` sends bounded idle announcements to a local rekordbox.
+  The client now reads compact introduction and root menu replies alongside
+  padded player replies. See [the local checks](docs/TESTING.md#same-computer-checks).
+- `link-export` offers a classic library to one RX3 on a named USB Ethernet
+  adapter. It uses a separate computer role and revokes database and audio
+  access when the session stops. [Hardware checks](docs/RX3-USB-LINK-EXPORT.md)
+  remain open.
+
 ## 0.5.0
 
 Plain sticks both ways, and a medium's size ([work log 034](work_log/034-plain-sticks-both-ways.md)).

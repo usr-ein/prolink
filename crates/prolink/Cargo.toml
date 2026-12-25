@@ -30,6 +30,8 @@ unicode-normalization.workspace = true
 workspace = true
 
 [dev-dependencies]
+# Pause the clock to test the RX3 join timeout and cleanup.
+tokio = { workspace = true, features = ["test-util"] }
 # Replaying real captured traffic through the servers. A dev-dependency only:
 # nothing in this crate reads a capture at run time.
 prolink-capture.workspace = true
