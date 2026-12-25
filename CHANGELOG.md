@@ -9,11 +9,19 @@ by [`work_log/`](work_log/README.md).
 
 ## Unreleased
 
-What a TriMixxx deck served, and where, that it should not have (TriMixxx
-1.0.2). No wire change: on the players' link everything is asked and
-answered as before.
+### On the wire
+
+- **The analysis counter stops at its maximum after about 29 hours.**
+  The fifth word of beat grid (`0x4602`) and detail waveform (`0x4a02`)
+  replies used to drop from `0xffffffd8` to 1 at 104,857,600 ms of server
+  uptime. It now stays at `0xffffffff` until restart. Only that word changes.
+  This is the server's policy. A deck's behaviour at the boundary is unknown.
+  See [the analysis replies](docs/PROTOCOL.md) §5.11.
 
 ### Behind the API
+
+What a TriMixxx deck served, and where, that it should not have (TriMixxx
+1.0.2). These changes leave the replies on the players' link as before.
 
 - **prolink:** `local_volumes` offers a plain stick on Linux only where the
   kernel's mount table has a USB disk (`/dev/sd*`), the rule TriMixxx's own
